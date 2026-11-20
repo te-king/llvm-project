@@ -20,6 +20,15 @@ struct AEONRegisterInfo : public AEONGenRegisterInfo {
                            unsigned FIOperandNum,
                            RegScavenger *RS = nullptr) const override;
   Register getFrameRegister(const MachineFunction &MF) const override;
+
+  // Stack offsets that do not fit a 16-bit displacement are built in a
+  // scratch register, which the register scavenger provides.
+  bool requiresRegisterScavenging(const MachineFunction &) const override {
+    return true;
+  }
+  bool requiresFrameIndexScavenging(const MachineFunction &) const override {
+    return true;
+  }
 };
 
 } // namespace llvm

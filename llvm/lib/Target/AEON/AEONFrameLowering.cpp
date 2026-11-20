@@ -5,6 +5,7 @@
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/RegisterScavenging.h"
 #include "llvm/Target/TargetOptions.h"
 
 using namespace llvm;
@@ -67,9 +68,26 @@ void AEONFrameLowering::determineCalleeSaves(MachineFunction &MF,
     SavedRegs.set(AEON::R22);
 }
 
+// In a frame that may exceed the reach of a 16-bit displacement, building an
+// address needs a scratch register. Reserve a slot the register scavenger can
+// spill to if no register happens to be free at that point. The slot is laid
+// out next to the final stack pointer, so it is always within reach itself.
+void AEONFrameLowering::processFunctionBeforeFrameFinalized(
+    MachineFunction &MF, RegScavenger *RS) const {
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  // Leave room for what the estimate does not include: callee-saved
+  // registers, alignment padding and incoming stack arguments.
+  if (RS && !isInt<15>(MFI.estimateStackSize(MF)))
+    RS->addScavengingFrameIndex(MFI.CreateSpillStackObject(4, Align(4)));
+}
+
 void AEONFrameLowering::emitPrologue(MachineFunction &MF,
                                      MachineBasicBlock &MBB) const {
-  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  // Keep the stack pointer 8-byte aligned in every function, including ones
+  // that make no calls the compiler can see: inline assembly may call out,
+  // and an interrupt handler may run on top of any frame.
+  MFI.setStackSize(alignTo(MFI.getStackSize(), getStackAlign()));
   const AEONInstrInfo &TII = *STI.getInstrInfo();
   MachineBasicBlock::iterator MBBI = MBB.begin();
   DebugLoc DL;

@@ -438,8 +438,8 @@ SDValue AEONTargetLowering::LowerFormalArguments(
 
   for (unsigned I = 0, E = ArgLocs.size(); I != E; ++I) {
     CCValAssign &VA = ArgLocs[I];
-    if (Ins[I].Flags.isByVal())
-      report_fatal_error("AEON: byval arguments are not supported yet");
+    // A byval argument arrives as the address of a copy the caller made (see
+    // LowerCall), so it is handled like any other pointer.
 
     if (VA.isRegLoc()) {
       Register VReg = MRI.createVirtualRegister(&AEON::GPRRegClass);
@@ -540,6 +540,31 @@ SDValue AEONTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   CCInfo.AnalyzeCallOperands(Outs, CC_AEON);
   unsigned NumBytes = CCInfo.getStackSize();
 
+  // byval arguments: the caller copies the object into its own frame and
+  // passes the address of the copy as an ordinary pointer argument. This is
+  // how the vendor compiler passes aggregates larger than 8 bytes.
+  SmallVector<SDValue, 4> ByValCopies;
+  for (unsigned I = 0, E = Outs.size(); I != E; ++I) {
+    ISD::ArgFlagsTy Flags = Outs[I].Flags;
+    if (!Flags.isByVal())
+      continue;
+    unsigned Size = Flags.getByValSize();
+    Align SrcAlign = Flags.getNonZeroByValAlign();
+    Align DstAlign = std::max(SrcAlign, Align(4));
+    int FI = MF.getFrameInfo().CreateStackObject(std::max(Size, 1u), DstAlign,
+                                                 /*isSpillSlot=*/false);
+    SDValue Copy = DAG.getFrameIndex(FI, MVT::i32);
+    if (Size)
+      Chain = DAG.getMemcpy(Chain, DL, Copy, OutVals[I],
+                            DAG.getConstant(Size, DL, MVT::i32), DstAlign,
+                            SrcAlign, /*isVol=*/false, /*AlwaysInline=*/false,
+                            /*CI=*/nullptr, std::nullopt,
+                            MachinePointerInfo::getFixedStack(MF, FI),
+                            MachinePointerInfo());
+    ByValCopies.push_back(Copy);
+  }
+  unsigned NextByValCopy = 0;
+
   Chain = DAG.getCALLSEQ_START(Chain, NumBytes, 0, DL);
 
   SmallVector<std::pair<Register, SDValue>, 6> RegsToPass;
@@ -550,7 +575,7 @@ SDValue AEONTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
     CCValAssign &VA = ArgLocs[I];
     SDValue Arg = OutVals[I];
     if (Outs[I].Flags.isByVal())
-      report_fatal_error("AEON: byval arguments are not supported yet");
+      Arg = ByValCopies[NextByValCopy++];
 
     switch (VA.getLocInfo()) {
     case CCValAssign::Full:

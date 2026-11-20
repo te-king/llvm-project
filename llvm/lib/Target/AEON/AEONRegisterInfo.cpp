@@ -5,6 +5,8 @@
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/CodeGen/TargetInstrInfo.h"
 #include "llvm/CodeGen/TargetFrameLowering.h"
 #include "llvm/CodeGen/TargetSubtargetInfo.h"
 #include "llvm/Support/ErrorHandling.h"
@@ -66,9 +68,28 @@ bool AEONRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   if (FrameReg == AEON::R1)
     Offset += SPAdj;
 
-  if (!isInt<16>(Offset))
-    report_fatal_error("AEON: stack frames larger than 32 KiB are not "
-                       "supported yet");
+  if (!isInt<16>(Offset)) {
+    // Out of reach of a 16-bit displacement: put the upper part into a
+    // scratch register and keep the lower part as the displacement.
+    //   b.movhi tmp,hi ; b.add tmp,<frame reg>,tmp ; ... lo(tmp)
+    // Lo and Offset differ by a multiple of 65536, so a displacement that was
+    // a multiple of the access size stays one.
+    MachineBasicBlock &MBB = *MI.getParent();
+    const TargetInstrInfo &TII = *MF.getSubtarget().getInstrInfo();
+    DebugLoc DL = MI.getDebugLoc();
+    int64_t Lo = SignExtend64<16>(Offset);
+    uint32_t Hi = (uint32_t)(Offset - Lo) >> 16;
+    Register Tmp = MF.getRegInfo().createVirtualRegister(&AEON::GPRRegClass);
+    BuildMI(MBB, II, DL, TII.get(AEON::MOVHI), Tmp).addImm(Hi);
+    BuildMI(MBB, II, DL, TII.get(AEON::ADD), Tmp)
+        .addReg(FrameReg)
+        .addReg(Tmp, RegState::Kill);
+    MI.getOperand(FIOperandNum)
+        .ChangeToRegister(Tmp, /*isDef=*/false, /*isImp=*/false,
+                          /*isKill=*/true);
+    MI.getOperand(FIOperandNum + 1).ChangeToImmediate(Lo);
+    return false;
+  }
 
   MI.getOperand(FIOperandNum).ChangeToRegister(FrameReg, /*isDef=*/false);
   MI.getOperand(FIOperandNum + 1).ChangeToImmediate(Offset);
