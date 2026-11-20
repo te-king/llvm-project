@@ -43,6 +43,14 @@ def AEONmfspr    : SDNode<"AEONISD::MFSPR", SDT_AEONMfspr,
                           [SDNPHasChain, SDNPSideEffect]>;
 def AEONmtspr    : SDNode<"AEONISD::MTSPR", SDT_AEONMtspr,
                           [SDNPHasChain, SDNPSideEffect]>;
+def AEONtailcall : SDNode<"AEONISD::TAILCALL", SDT_AEONCall,
+                          [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
+// 64-bit add/subtract: (lo, hi) = (alo, ahi) op (blo, bhi).
+def SDT_AEONAddSub64 : SDTypeProfile<2, 4, [SDTCisVT<0, i32>, SDTCisVT<1, i32>,
+                                            SDTCisVT<2, i32>, SDTCisVT<3, i32>,
+                                            SDTCisVT<4, i32>, SDTCisVT<5, i32>]>;
+def AEONadd64    : SDNode<"AEONISD::ADD64", SDT_AEONAddSub64>;
+def AEONsub64    : SDNode<"AEONISD::SUB64", SDT_AEONAddSub64>;
 def AEONhi       : SDNode<"AEONISD::HI", SDTIntUnaryOp>;
 def AEONlo       : SDNode<"AEONISD::LO", SDTIntUnaryOp>;
 
@@ -53,6 +61,10 @@ def AEONlo       : SDNode<"AEONISD::LO", SDTIntUnaryOp>;
 def simm16 : Operand<i32>, ImmLeaf<i32, [{ return isInt<16>(Imm); }]>;
 def uimm16 : Operand<i32>, ImmLeaf<i32, [{ return isUInt<16>(Imm); }]>;
 def uimm5  : Operand<i32>, ImmLeaf<i32, [{ return isUInt<5>(Imm); }]>;
+// b.movi and the constant operands of b.cmovri/b.cmovir/b.cmovii.
+def simm5  : Operand<i32>, ImmLeaf<i32, [{ return isInt<5>(Imm); }]>;
+// The constant of a fused compare-and-branch (l.b<cc>i).
+def simm8  : Operand<i32>, ImmLeaf<i32, [{ return isInt<8>(Imm); }]>;
 
 // A constant whose low 16 bits are zero: a single b.movhi.
 def immhi16 : ImmLeaf<i32, [{ return (Imm & 0xffff) == 0; }]>;
@@ -167,6 +179,40 @@ def SRAI : ALU_ri<"b.srai", sra, uimm5>;
 def EXTBS : Ext<"b.extbs", i8>;
 def EXTHS : Ext<"b.exths", i16>;
 
+// Zero extension: never longer than the equivalent b.andi.
+let AddedComplexity = 2 in {
+  def EXTBZ : AEONInst<(outs GPR:$rd), (ins GPR:$ra), "b.extbz\t$rd,$ra",
+                       [(set GPR:$rd, (and GPR:$ra, 0xff))]>;
+  def EXTHZ : AEONInst<(outs GPR:$rd), (ins GPR:$ra), "b.exthz\t$rd,$ra",
+                       [(set GPR:$rd, (and GPR:$ra, 0xffff))]>;
+}
+
+// Rotate right. Rotate left is turned into this by the legalizer.
+def ROR  : ALU_rr<"b.ror", rotr>;
+def RORI : ALU_ri<"b.rori", rotr, uimm5>;
+
+// b.clz of zero gives -1 and b.ff1 (1-based index of the lowest set bit)
+// gives 0, so only the zero-undefined forms map onto them directly.
+def CLZ : AEONInst<(outs GPR:$rd), (ins GPR:$ra), "b.clz\t$rd,$ra",
+                   [(set GPR:$rd, (ctlz_zero_poison GPR:$ra))]>;
+def FF1 : AEONInst<(outs GPR:$rd), (ins GPR:$ra), "b.ff1\t$rd,$ra", []>;
+def : Pat<(cttz_zero_poison GPR:$ra), (ADDI (FF1 GPR:$ra), -1)>;
+
+// 64-bit add and subtract through the carry bit. The two instructions are
+// kept as one unit so that nothing that changes the carry can be placed
+// between them, and $lo is written before $ah/$bh are read.
+class AddSub64<string lo, string hi, SDNode op>
+    : AEONInst<(outs GPR:$lo, GPR:$hi),
+               (ins GPR:$al, GPR:$ah, GPR:$bl, GPR:$bh),
+               !strconcat(lo, "\t$lo,$al,$bl\n\t", hi, "\t$hi,$ah,$bh"),
+               [(set GPR:$lo, GPR:$hi,
+                     (op GPR:$al, GPR:$ah, GPR:$bl, GPR:$bh))]> {
+  let Size = 8;
+  let Constraints = "@earlyclobber $lo";
+}
+def ADD64 : AddSub64<"b.add", "b.addc", AEONadd64>;
+def SUB64 : AddSub64<"b.sub", "b.subb", AEONsub64>;
+
 let isMoveReg = 1 in
 def MOV : AEONInst<(outs GPR:$rd), (ins GPR:$ra), "b.mov\t$rd,$ra", []>;
 
@@ -178,6 +224,12 @@ def MOVHI : AEONInst<(outs GPR:$rd), (ins i32imm:$imm), "b.movhi\t$rd,$imm",
 //===----------------------------------------------------------------------===//
 // Constants
 //===----------------------------------------------------------------------===//
+
+// -16..15 is a two-byte b.movi.
+let isReMaterializable = 1, isAsCheapAsAMove = 1, isMoveImm = 1,
+    AddedComplexity = 2 in
+def MOVI : AEONInst<(outs GPR:$rd), (ins simm5:$imm), "b.movi\t$rd,$imm",
+                    [(set GPR:$rd, simm5:$imm)]>;
 
 def : Pat<(i32 simm16:$imm), (ADDI (i32 R0), simm16:$imm)>;
 def : Pat<(i32 uimm16:$imm), (ORI (i32 R0), uimm16:$imm)>;
@@ -232,19 +284,46 @@ let isBranch = 1, isTerminator = 1 in {
                      "l.b${cc}\t$ra,$rb,$target",
                      [(AEONbrcc bb:$target, timm:$cc, GPR:$ra, GPR:$rb)]>;
 
+  // Compare against a constant and branch. With a constant that fits 8 bits
+  // the assembler has a fused, relaxing form; otherwise the compare takes a
+  // 16-bit constant and is followed by a branch on the flag.
+  let AddedComplexity = 2 in
+  def BCCI : AEONInst<(outs),
+                      (ins ccop:$cc, GPR:$ra, simm8:$imm, brtarget:$target),
+                      "l.b${cc}i\t$ra,$imm,$target",
+                      [(AEONbrcc bb:$target, timm:$cc, GPR:$ra, simm8:$imm)]>;
+  let AddedComplexity = 1, Size = 8 in
+  def BCCIW : AEONInst<(outs),
+                       (ins ccop:$cc, GPR:$ra, simm16:$imm, brtarget:$target),
+                       "b.sf${cc}i\t$ra,$imm\n\tb.bf\t$target",
+                       [(AEONbrcc bb:$target, timm:$cc, GPR:$ra,
+                         simm16:$imm)]>;
+
   let isBarrier = 1, isIndirectBranch = 1 in
   def JR : AEONInst<(outs), (ins GPR:$ra), "b.jr\t$ra", [(brind GPR:$ra)]>;
 }
 
 // rd = (ra <cc> rb) ? rt : rf, as a compare that sets the flag followed by a
 // conditional move.
-def SELECT_CC : AEONInst<(outs GPR:$rd),
-                         (ins ccop:$cc, GPR:$ra, GPR:$rb, GPR:$rt, GPR:$rf),
-                         "b.sf${cc}\t$ra,$rb\n\tb.cmov\t$rd,$rt,$rf",
-                         [(set GPR:$rd, (AEONselectcc timm:$cc, GPR:$ra,
-                                         GPR:$rb, GPR:$rt, GPR:$rf))]> {
+// The compared value and either selected value can also be a constant
+// (16 bits for the compare, 5 bits for the conditional move).
+class SelectCC<string cmp, string mov, DAGOperand rbty, DAGOperand rtty,
+               DAGOperand rfty>
+    : AEONInst<(outs GPR:$rd),
+               (ins ccop:$cc, GPR:$ra, rbty:$rb, rtty:$rt, rfty:$rf),
+               !strconcat(cmp, "\t$ra,$rb\n\t", mov, "\t$rd,$rt,$rf"),
+               [(set GPR:$rd, (AEONselectcc timm:$cc, GPR:$ra, rbty:$rb,
+                               rtty:$rt, rfty:$rf))]> {
   let Size = 8;
 }
+multiclass SelectCCForms<string cmp, DAGOperand rbty> {
+  def "" : SelectCC<cmp, "b.cmov", rbty, GPR, GPR>;
+  def _RI : SelectCC<cmp, "b.cmovri", rbty, GPR, simm5>;
+  def _IR : SelectCC<cmp, "b.cmovir", rbty, simm5, GPR>;
+  def _II : SelectCC<cmp, "b.cmovii", rbty, simm5, simm5>;
+}
+defm SELECT_CC  : SelectCCForms<"b.sf${cc}", GPR>;
+defm SELECT_CCI : SelectCCForms<"b.sf${cc}i", simm16>;
 
 let isCall = 1, Defs = [R9] in {
   def JAL  : AEONInst<(outs), (ins calltarget:$target), "b.jal\t$target", []>;
@@ -253,6 +332,15 @@ let isCall = 1, Defs = [R9] in {
 }
 def : Pat<(AEONcall tglobaladdr:$dst), (JAL tglobaladdr:$dst)>;
 def : Pat<(AEONcall texternalsym:$dst), (JAL texternalsym:$dst)>;
+
+// Tail calls: the epilogue runs first, then a plain jump.
+let isCall = 1, isTerminator = 1, isReturn = 1, isBarrier = 1 in {
+  def TAILJ  : AEONInst<(outs), (ins calltarget:$target), "b.j\t$target", []>;
+  def TAILJR : AEONInst<(outs), (ins TGPR:$ra), "b.jr\t$ra",
+                        [(AEONtailcall TGPR:$ra)]>;
+}
+def : Pat<(AEONtailcall tglobaladdr:$dst), (TAILJ tglobaladdr:$dst)>;
+def : Pat<(AEONtailcall texternalsym:$dst), (TAILJ texternalsym:$dst)>;
 
 //===----------------------------------------------------------------------===//
 // Special-purpose registers. Used to mask interrupts around atomic

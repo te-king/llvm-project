@@ -67,6 +67,12 @@ void AEONInstPrinter::printCCOperand(const MCInst *MI, unsigned OpNo,
   case AEONCC::GEU:
     O << "geu";
     return;
+  case AEONCC::LES:
+    O << "les";
+    return;
+  case AEONCC::LEU:
+    O << "leu";
+    return;
   }
   llvm_unreachable("bad AEON condition code");
 }

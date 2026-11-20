@@ -17,6 +17,7 @@
 #include "llvm/CodeGen/SelectionDAG.h"
 #include "llvm/CodeGen/TargetCallingConv.h"
 #include "llvm/IR/Function.h"
+#include "llvm/IR/Instructions.h"
 #include "llvm/Support/ErrorHandling.h"
 
 using namespace llvm;
@@ -62,14 +63,28 @@ AEONTargetLowering::AEONTargetLowering(const TargetMachine &TM,
   for (unsigned Opc :
        {ISD::SREM,       ISD::UREM,        ISD::SDIVREM,    ISD::UDIVREM,
         ISD::MULHS,      ISD::MULHU,       ISD::SMUL_LOHI,  ISD::UMUL_LOHI,
-        ISD::SHL_PARTS,  ISD::SRL_PARTS,   ISD::SRA_PARTS,  ISD::ROTL,
-        ISD::ROTR,       ISD::BSWAP,       ISD::CTPOP,      ISD::CTLZ,
+        ISD::ROTL,
+        ISD::BSWAP,      ISD::CTPOP,       ISD::CTLZ,
         ISD::CTTZ,       ISD::ADDC,        ISD::ADDE,       ISD::SUBC,
         ISD::SUBE,       ISD::UADDO,       ISD::USUBO,      ISD::SADDO,
         ISD::SSUBO,      ISD::UADDO_CARRY, ISD::USUBO_CARRY, ISD::SMULO,
         ISD::UMULO,      ISD::ABS,         ISD::SMIN,       ISD::SMAX,
         ISD::UMIN,       ISD::UMAX})
     setOperationAction(Opc, MVT::i32, Expand);
+
+  // b.clz and b.ff1 implement the forms whose result for zero is undefined;
+  // the fully defined forms add a check for zero around them.
+  setOperationAction(ISD::CTLZ_ZERO_POISON, MVT::i32, Legal);
+  setOperationAction(ISD::CTTZ_ZERO_POISON, MVT::i32, Legal);
+
+  // 64-bit shifts by a variable amount: inline, with conditional moves
+  // picking between the "less than 32" and "32 or more" results.
+  for (unsigned Opc : {ISD::SHL_PARTS, ISD::SRL_PARTS, ISD::SRA_PARTS})
+    setOperationAction(Opc, MVT::i32, Custom);
+
+  // 64-bit add and subtract use the carry bit (b.add/b.addc, b.sub/b.subb).
+  setOperationAction(ISD::ADD, MVT::i64, Custom);
+  setOperationAction(ISD::SUB, MVT::i64, Custom);
 
   setOperationAction(ISD::SIGN_EXTEND_INREG, MVT::i1, Expand);
   for (MVT VT : MVT::integer_valuetypes())
@@ -123,6 +138,13 @@ SDValue AEONTargetLowering::LowerOperation(SDValue Op,
   case ISD::JumpTable:
   case ISD::ConstantPool:
     return lowerSymbol(Op, DAG);
+  case ISD::SHL_PARTS:
+  case ISD::SRL_PARTS:
+  case ISD::SRA_PARTS: {
+    SDValue Lo, Hi;
+    expandShiftParts(Op.getNode(), Lo, Hi, DAG);
+    return DAG.getMergeValues({Lo, Hi}, SDLoc(Op));
+  }
   case ISD::VASTART:
     return lowerVASTART(Op, DAG);
   case ISD::ATOMIC_FENCE:
@@ -153,11 +175,90 @@ SDValue AEONTargetLowering::LowerOperation(SDValue Op,
 // Conditions
 //===----------------------------------------------------------------------===//
 
+// Compare against a constant: b.sf<cc>i / l.b<cc>i take a sign-extended
+// 16-bit constant and exist for eq, ne, gts, gtu, les and leu. "<" and ">="
+// against C become "<=" and ">" against C-1. Returns true and updates CC and
+// RHS if the comparison can be done that way.
+static bool getAEONImmCC(ISD::CondCode CC, SDValue &RHS, const SDLoc &DL,
+                         SelectionDAG &DAG, AEONCC::CondCode &Out) {
+  auto *C = dyn_cast<ConstantSDNode>(RHS);
+  if (!C)
+    return false;
+  int64_t Val = C->getSExtValue();
+  switch (CC) {
+  case ISD::SETEQ:
+    Out = AEONCC::EQ;
+    break;
+  case ISD::SETNE:
+    Out = AEONCC::NE;
+    break;
+  case ISD::SETGT:
+    Out = AEONCC::GTS;
+    break;
+  case ISD::SETLE:
+    Out = AEONCC::LES;
+    break;
+  case ISD::SETUGT:
+    Out = AEONCC::GTU;
+    break;
+  case ISD::SETULE:
+    Out = AEONCC::LEU;
+    break;
+  case ISD::SETLT: // x < C  <=>  x <= C-1, unless C is the minimum
+    if (Val == INT32_MIN)
+      return false;
+    Out = AEONCC::LES;
+    --Val;
+    break;
+  case ISD::SETGE: // x >= C  <=>  x > C-1
+    if (Val == INT32_MIN)
+      return false;
+    Out = AEONCC::GTS;
+    --Val;
+    break;
+  case ISD::SETULT: // x <u C  <=>  x <=u C-1, unless C is 0
+    if (Val == 0)
+      return false;
+    Out = AEONCC::LEU;
+    --Val;
+    break;
+  case ISD::SETUGE:
+    if (Val == 0)
+      return false;
+    Out = AEONCC::GTU;
+    --Val;
+    break;
+  default:
+    return false;
+  }
+  // The constant is sign-extended for the unsigned comparisons too.
+  if (!isInt<16>(Val))
+    return false;
+  RHS = DAG.getSignedConstant(Val, DL, MVT::i32);
+  return true;
+}
+
 // Express "LHS <CC> RHS" with one of the six conditions the assembler has
 // branch forms for, swapping the operands for the "less" orderings.
 static SDValue getAEONCC(ISD::CondCode CC, SDValue &LHS, SDValue &RHS,
                          const SDLoc &DL, SelectionDAG &DAG) {
   AEONCC::CondCode Out;
+  // A constant on the left moves to the right.
+  if (isa<ConstantSDNode>(LHS) && !isa<ConstantSDNode>(RHS)) {
+    std::swap(LHS, RHS);
+    CC = ISD::getSetCCSwappedOperands(CC);
+  }
+  if (getAEONImmCC(CC, RHS, DL, DAG, Out))
+    return DAG.getTargetConstant(Out, DL, MVT::i32);
+
+  // "x >=u 0" is the one comparison against a small constant that has no
+  // constant form. It is always true; keep the constant out of the operands
+  // so the register-register form is not mistaken for a constant one.
+  if (CC == ISD::SETUGE && isNullConstant(RHS)) {
+    RHS = LHS;
+    return DAG.getTargetConstant(AEONCC::EQ, DL, MVT::i32);
+  }
+
   bool Swap = false;
   switch (CC) {
   case ISD::SETEQ:
@@ -421,6 +522,38 @@ SDValue AEONTargetLowering::lowerAtomicRMW(SDValue Op,
 }
 
 //===----------------------------------------------------------------------===//
+// 64-bit arithmetic
+//===----------------------------------------------------------------------===//
+
+// i64 add/sub are split here, before the generic code turns the carry into
+// compares: (lo, hi) = ADD64/SUB64(alo, ahi, blo, bhi), which is selected to
+// b.add + b.addc or b.sub + b.subb.
+void AEONTargetLowering::ReplaceNodeResults(SDNode *N,
+                                            SmallVectorImpl<SDValue> &Results,
+                                            SelectionDAG &DAG) const {
+  unsigned Opc;
+  switch (N->getOpcode()) {
+  case ISD::ADD:
+    Opc = AEONISD::ADD64;
+    break;
+  case ISD::SUB:
+    Opc = AEONISD::SUB64;
+    break;
+  default:
+    return;
+  }
+  if (N->getValueType(0) != MVT::i64)
+    return;
+  SDLoc DL(N);
+  auto [ALo, AHi] = DAG.SplitScalar(N->getOperand(0), DL, MVT::i32, MVT::i32);
+  auto [BLo, BHi] = DAG.SplitScalar(N->getOperand(1), DL, MVT::i32, MVT::i32);
+  SDValue Res = DAG.getNode(Opc, DL, DAG.getVTList(MVT::i32, MVT::i32), ALo,
+                            AHi, BLo, BHi);
+  Results.push_back(
+      DAG.getNode(ISD::BUILD_PAIR, DL, MVT::i64, Res, Res.getValue(1)));
+}
+
+//===----------------------------------------------------------------------===//
 // Calling convention
 //===----------------------------------------------------------------------===//
 
@@ -520,6 +653,12 @@ AEONTargetLowering::LowerReturn(SDValue Chain, CallingConv::ID CallConv,
   return DAG.getNode(AEONISD::RET_GLUE, DL, MVT::Other, RetOps);
 }
 
+// Lets CodeGenPrepare duplicate a return into the blocks that end in a call
+// marked "tail", so each of them can become a jump.
+bool AEONTargetLowering::mayBeEmittedAsTailCall(const CallInst *CI) const {
+  return CI->isTailCall();
+}
+
 SDValue AEONTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
                                       SmallVectorImpl<SDValue> &InVals) const {
   SelectionDAG &DAG = CLI.DAG;
@@ -533,12 +672,22 @@ SDValue AEONTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   bool IsVarArg = CLI.IsVarArg;
   MachineFunction &MF = DAG.getMachineFunction();
 
-  CLI.IsTailCall = false;
-
   SmallVector<CCValAssign, 16> ArgLocs;
   CCState CCInfo(CallConv, IsVarArg, MF, ArgLocs, *DAG.getContext());
   CCInfo.AnalyzeCallOperands(Outs, CC_AEON);
   unsigned NumBytes = CCInfo.getStackSize();
+
+  // A call in tail position becomes a jump when the callee needs nothing
+  // from this frame: all of its arguments are in registers and none of them
+  // is a by-value copy that lives here.
+  bool IsTailCall = CLI.IsTailCall && NumBytes == 0 &&
+                    CallConv == MF.getFunction().getCallingConv() &&
+                    none_of(Outs, [](const ISD::OutputArg &O) {
+                      return O.Flags.isByVal();
+                    });
+  if (!IsTailCall && CLI.CB && CLI.CB->isMustTailCall())
+    report_fatal_error("AEON: cannot honour musttail for this call");
+  CLI.IsTailCall = IsTailCall;
 
   // byval arguments: the caller copies the object into its own frame and
   // passes the address of the copy as an ordinary pointer argument. This is
@@ -565,7 +714,8 @@ SDValue AEONTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   }
   unsigned NextByValCopy = 0;
 
-  Chain = DAG.getCALLSEQ_START(Chain, NumBytes, 0, DL);
+  if (!IsTailCall)
+    Chain = DAG.getCALLSEQ_START(Chain, NumBytes, 0, DL);
 
   SmallVector<std::pair<Register, SDValue>, 6> RegsToPass;
   SmallVector<SDValue, 8> MemOpChains;
@@ -638,6 +788,11 @@ SDValue AEONTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
 
   if (Glue.getNode())
     Ops.push_back(Glue);
+
+  if (IsTailCall) {
+    MF.getFrameInfo().setHasTailCall();
+    return DAG.getNode(AEONISD::TAILCALL, DL, MVT::Other, Ops);
+  }
 
   Chain = DAG.getNode(AEONISD::CALL, DL, DAG.getVTList(MVT::Other, MVT::Glue),
                       Ops);

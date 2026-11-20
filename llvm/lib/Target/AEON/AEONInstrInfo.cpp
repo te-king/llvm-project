@@ -81,6 +81,11 @@ Register AEONInstrInfo::isStoreToStackSlot(const MachineInstr &MI,
 // triple (cc, ra, rb).
 //===----------------------------------------------------------------------===//
 
+// Conditional branches all have the operands (cc, ra, rb or constant, target).
+static bool isCondBranch(unsigned Opc) {
+  return Opc == AEON::BCC || Opc == AEON::BCCI || Opc == AEON::BCCIW;
+}
+
 bool AEONInstrInfo::analyzeBranch(MachineBasicBlock &MBB,
                                   MachineBasicBlock *&TBB,
                                   MachineBasicBlock *&FBB,
@@ -129,11 +134,11 @@ bool AEONInstrInfo::analyzeBranch(MachineBasicBlock &MBB,
     TBB = I->getOperand(0).getMBB();
     return false;
   }
-  if (NumTerminators == 1 && I->getOpcode() == AEON::BCC) {
+  if (NumTerminators == 1 && isCondBranch(I->getOpcode())) {
     ParseCond(*I);
     return false;
   }
-  if (NumTerminators == 2 && std::prev(I)->getOpcode() == AEON::BCC &&
+  if (NumTerminators == 2 && isCondBranch(std::prev(I)->getOpcode()) &&
       I->getOpcode() == AEON::J) {
     ParseCond(*std::prev(I));
     FBB = I->getOperand(0).getMBB();
@@ -151,7 +156,7 @@ unsigned AEONInstrInfo::removeBranch(MachineBasicBlock &MBB,
     --I;
     if (I->isDebugInstr())
       continue;
-    if (I->getOpcode() != AEON::J && I->getOpcode() != AEON::BCC)
+    if (I->getOpcode() != AEON::J && !isCondBranch(I->getOpcode()))
       break;
     I->eraseFromParent();
     I = MBB.end();
@@ -175,7 +180,10 @@ unsigned AEONInstrInfo::insertBranch(MachineBasicBlock &MBB,
     return 1;
   }
 
-  BuildMI(&MBB, DL, get(AEON::BCC))
+  unsigned Opc = AEON::BCC;
+  if (Cond[2].isImm())
+    Opc = isInt<8>(Cond[2].getImm()) ? AEON::BCCI : AEON::BCCIW;
+  BuildMI(&MBB, DL, get(Opc))
       .add(Cond[0])
       .add(Cond[1])
       .add(Cond[2])
@@ -189,6 +197,32 @@ unsigned AEONInstrInfo::insertBranch(MachineBasicBlock &MBB,
 bool AEONInstrInfo::reverseBranchCondition(
     SmallVectorImpl<MachineOperand> &Cond) const {
   assert(Cond.size() == 3 && "bad AEON branch condition");
+  if (Cond[2].isImm()) {
+    // Against a constant every condition has a direct opposite.
+    switch (Cond[0].getImm()) {
+    case AEONCC::EQ:
+      Cond[0].setImm(AEONCC::NE);
+      break;
+    case AEONCC::NE:
+      Cond[0].setImm(AEONCC::EQ);
+      break;
+    case AEONCC::GTS:
+      Cond[0].setImm(AEONCC::LES);
+      break;
+    case AEONCC::LES:
+      Cond[0].setImm(AEONCC::GTS);
+      break;
+    case AEONCC::GTU:
+      Cond[0].setImm(AEONCC::LEU);
+      break;
+    case AEONCC::LEU:
+      Cond[0].setImm(AEONCC::GTU);
+      break;
+    default:
+      llvm_unreachable("bad AEON condition code for a constant compare");
+    }
+    return false;
+  }
   // !(a == b) is a != b. For the orderings, !(a > b) is b >= a, so the
   // condition flips between the strict and non-strict form and the operands
   // trade places.

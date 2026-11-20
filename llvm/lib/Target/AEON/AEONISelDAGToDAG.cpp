@@ -121,6 +121,16 @@ void AEONDAGToDAGISel::Select(SDNode *N) {
     return;
   }
 
+  // A zero that is needed in a register is r0. Copies of it are folded into
+  // their users afterwards because r0 is a constant register.
+  if (N->getOpcode() == ISD::Constant && N->getValueType(0) == MVT::i32 &&
+      cast<ConstantSDNode>(N)->isZero()) {
+    SDValue Zero = CurDAG->getCopyFromReg(CurDAG->getEntryNode(), SDLoc(N),
+                                          AEON::R0, MVT::i32);
+    ReplaceNode(N, Zero.getNode());
+    return;
+  }
+
   if (N->getOpcode() == ISD::FrameIndex) {
     // The address of a stack object: b.addi rd,<frame reg>,<offset>.
     SDLoc DL(N);

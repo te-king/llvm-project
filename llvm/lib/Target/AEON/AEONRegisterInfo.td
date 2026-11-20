@@ -6,7 +6,9 @@ class AEONReg<bits<5> num, string n> : Register<n> {
 // r0 = hardwired zero, r1 = stack pointer, r9 = link register,
 // r22 = frame pointer when one is needed. r2 is never used by the vendor
 // compiler's output, so it is kept reserved.
-foreach i = 0-31 in {
+let isConstant = true in
+def R0 : AEONReg<0, "r0">, DwarfRegNum<[0]>;
+foreach i = 1-31 in {
   def R#i : AEONReg<i, "r"#i>, DwarfRegNum<[i]>;
 }
 
@@ -17,3 +19,7 @@ def GPR : RegisterClass<"AEON", [i32], 32,
          R22,                       // callee-saved / frame pointer
          R9,                        // link register
          R2, R1, R0)>;
+
+// Registers that can hold the target of an indirect tail call: caller-saved
+// (so the epilogue does not reload them) and not used for arguments.
+def TGPR : RegisterClass<"AEON", [i32], 32, (add (sequence "R%i", 23, 31))>;

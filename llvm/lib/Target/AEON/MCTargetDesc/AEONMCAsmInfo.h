@@ -29,9 +29,11 @@ enum { MO_NO_FLAG, MO_HI, MO_LO };
 } // namespace AEONII
 
 namespace AEONCC {
-// Conditions of the form "ra <cc> rb". Only these six exist as l.b<cc>
-// branches; the other orderings are obtained by swapping the operands.
-enum CondCode { EQ, NE, GTS, GES, GTU, GEU };
+// Conditions of the form "ra <cc> rb". Between two registers only the first
+// six exist as l.b<cc> branches; the other orderings are obtained by swapping
+// the operands. Against a constant the assembler has eq, ne, gts, gtu, les
+// and leu (b.sf<cc>i / l.b<cc>i), so LES and LEU only appear there.
+enum CondCode { EQ, NE, GTS, GES, GTU, GEU, LES, LEU };
 } // namespace AEONCC
 
 } // namespace llvm

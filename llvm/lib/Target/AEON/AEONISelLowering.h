@@ -12,6 +12,8 @@ public:
   AEONTargetLowering(const TargetMachine &TM, const AEONSubtarget &STI);
 
   SDValue LowerOperation(SDValue Op, SelectionDAG &DAG) const override;
+  void ReplaceNodeResults(SDNode *N, SmallVectorImpl<SDValue> &Results,
+                          SelectionDAG &DAG) const override;
 
   bool CanLowerReturn(CallingConv::ID CallConv, MachineFunction &MF,
                       bool IsVarArg,
@@ -25,6 +27,8 @@ public:
   void LowerAsmOperandForConstraint(SDValue Op, StringRef Constraint,
                                     std::vector<SDValue> &Ops,
                                     SelectionDAG &DAG) const override;
+
+  bool mayBeEmittedAsTailCall(const CallInst *CI) const override;
 
 private:
   SDValue lowerBR_CC(SDValue Op, SelectionDAG &DAG) const;
