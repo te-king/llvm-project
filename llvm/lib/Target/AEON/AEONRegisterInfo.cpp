@@ -55,15 +55,17 @@ bool AEONRegisterInfo::eliminateFrameIndex(MachineBasicBlock::iterator II,
   const MachineFrameInfo &MFI = MF.getFrameInfo();
 
   int FrameIndex = MI.getOperand(FIOperandNum).getIndex();
-  // Object offsets are relative to the stack pointer on entry. The frame
-  // register (r1, or r22 when a frame pointer is used) holds the stack
-  // pointer as it is right after the prologue, i.e. entry - StackSize.
-  int64_t Offset = MFI.getObjectOffset(FrameIndex) + MFI.getStackSize() +
+  // The frame lowering knows the layout: which register an object is reached
+  // from and at what offset.
+  Register FrameReg;
+  int64_t Offset = MF.getSubtarget()
+                       .getFrameLowering()
+                       ->getFrameIndexReference(MF, FrameIndex, FrameReg)
+                       .getFixed() +
                    MI.getOperand(FIOperandNum + 1).getImm();
   // Callee-saved slots are only touched by the prologue and epilogue, at
   // points where r22 is not valid (not yet set / about to be reloaded) but r1
-  // holds the post-prologue stack pointer.
-  Register FrameReg = getFrameRegister(MF);
+  // holds the same value r22 has in the body.
   for (const CalleeSavedInfo &CS : MFI.getCalleeSavedInfo())
     if (CS.getFrameIdx() == FrameIndex)
       FrameReg = AEON::R1;

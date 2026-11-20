@@ -22,11 +22,60 @@ using namespace llvm;
 //
 // r22 is set to the post-prologue stack pointer only in functions that move
 // the stack pointer again later (dynamic allocas).
+//
+// A function with a local that needs more than the 8-byte alignment the stack
+// has is laid out differently, because rounding the stack pointer down leaves
+// an unknown gap:
+//
+//   entry r1 ->  +---------------------------+
+//                | callee-saved regs         |
+//   r22      ->  +---------------------------+   = entry r1 - CSSize
+//                | (alignment gap)           |
+//                | locals                    |
+//                | outgoing call arguments   |
+//   r1       ->  +---------------------------+   aligned
+//
+// Incoming stack arguments and the callee-saved slots are reached from r22,
+// everything else from r1.
+
+// The size of the callee-saved area in a realigned frame, kept a multiple of
+// the stack alignment so the stack pointer is aligned at every step.
+static unsigned calleeSavedAreaSize(const MachineFrameInfo &MFI) {
+  return alignTo(4 * MFI.getCalleeSavedInfo().size(), 8);
+}
+
+static bool isCalleeSavedSlot(const MachineFrameInfo &MFI, int FI) {
+  for (const CalleeSavedInfo &CS : MFI.getCalleeSavedInfo())
+    if (CS.getFrameIdx() == FI)
+      return true;
+  return false;
+}
+
+// Where a stack object lives: register plus offset. This is what frame index
+// elimination and debug information both use.
+StackOffset
+AEONFrameLowering::getFrameIndexReference(const MachineFunction &MF, int FI,
+                                          Register &FrameReg) const {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  const TargetRegisterInfo *TRI = STI.getRegisterInfo();
+  int64_t Offset = MFI.getObjectOffset(FI);
+  if (!TRI->hasStackRealignment(MF)) {
+    FrameReg = hasFP(MF) ? AEON::R22 : AEON::R1;
+    return StackOffset::getFixed(Offset + MFI.getStackSize());
+  }
+  if (FI < 0 || isCalleeSavedSlot(MFI, FI)) {
+    FrameReg = AEON::R22;
+    return StackOffset::getFixed(Offset + calleeSavedAreaSize(MFI));
+  }
+  FrameReg = AEON::R1;
+  return StackOffset::getFixed(Offset + MFI.getStackSize());
+}
 
 bool AEONFrameLowering::hasFPImpl(const MachineFunction &MF) const {
   const MachineFrameInfo &MFI = MF.getFrameInfo();
   return MF.getTarget().Options.DisableFramePointerElim(MF) ||
-         MFI.hasVarSizedObjects() || MFI.isFrameAddressTaken();
+         MFI.hasVarSizedObjects() || MFI.isFrameAddressTaken() ||
+         STI.getRegisterInfo()->hasStackRealignment(MF);
 }
 
 bool AEONFrameLowering::hasReservedCallFrame(const MachineFunction &MF) const {
@@ -103,10 +152,17 @@ void AEONFrameLowering::emitPrologue(MachineFunction &MF,
   MachineBasicBlock::iterator MBBI = MBB.begin();
   DebugLoc DL;
 
-  // Allocate the whole frame first: the callee-saved stores that follow are
-  // addressed from the new stack pointer.
-  adjustStack(MBB, MBBI, DL, -(int64_t)MFI.getStackSize(),
-              MachineInstr::FrameSetup);
+  const bool Realign = STI.getRegisterInfo()->hasStackRealignment(MF);
+  if (Realign && MFI.hasVarSizedObjects())
+    report_fatal_error("AEON: over-aligned locals together with "
+                       "variable-sized stack objects are not supported");
+
+  // Normally the whole frame is allocated first and the callee-saved stores
+  // that follow are addressed from the new stack pointer. When realigning,
+  // only the callee-saved area is allocated here.
+  const uint64_t FirstAdjust =
+      Realign ? calleeSavedAreaSize(MFI) : MFI.getStackSize();
+  adjustStack(MBB, MBBI, DL, -(int64_t)FirstAdjust, MachineInstr::FrameSetup);
 
   // Frame information for debuggers and unwinders. The canonical frame
   // address is the stack pointer on entry.
@@ -118,8 +174,8 @@ void AEONFrameLowering::emitPrologue(MachineFunction &MF,
         .addCFIIndex(Index)
         .setMIFlag(MachineInstr::FrameSetup);
   };
-  if (EmitCFI && MFI.getStackSize())
-    BuildCFI(MCCFIInstruction::cfiDefCfaOffset(nullptr, MFI.getStackSize()));
+  if (EmitCFI && FirstAdjust)
+    BuildCFI(MCCFIInstruction::cfiDefCfaOffset(nullptr, FirstAdjust));
 
   // Step over the callee-saved stores, which directly follow. They are part
   // of the prologue: mark them so, and attribute them to the function's
@@ -146,6 +202,23 @@ void AEONFrameLowering::emitPrologue(MachineFunction &MF,
   if (EmitCFI)
     BuildCFI(MCCFIInstruction::createDefCfaRegister(
         nullptr, MRI->getDwarfRegNum(AEON::R22, true)));
+
+  if (!Realign)
+    return;
+
+  // Allocate the rest and round the stack pointer down to the alignment the
+  // locals need. Shifting the low bits out and back needs no scratch register.
+  adjustStack(MBB, MBBI, DL, -(int64_t)(MFI.getStackSize() - FirstAdjust),
+              MachineInstr::FrameSetup);
+  unsigned Shift = Log2(MFI.getMaxAlign());
+  BuildMI(MBB, MBBI, DL, TII.get(AEON::SRLI), AEON::R1)
+      .addReg(AEON::R1)
+      .addImm(Shift)
+      .setMIFlag(MachineInstr::FrameSetup);
+  BuildMI(MBB, MBBI, DL, TII.get(AEON::SLLI), AEON::R1)
+      .addReg(AEON::R1)
+      .addImm(Shift)
+      .setMIFlag(MachineInstr::FrameSetup);
 }
 
 void AEONFrameLowering::emitEpilogue(MachineFunction &MF,
@@ -169,7 +242,12 @@ void AEONFrameLowering::emitEpilogue(MachineFunction &MF,
         .setMIFlag(MachineInstr::FrameDestroy);
   }
 
-  adjustStack(MBB, MBBI, DL, MFI.getStackSize(), MachineInstr::FrameDestroy);
+  // In a realigned frame r22 (now back in r1) is the bottom of the
+  // callee-saved area, not of the whole frame.
+  const bool Realign = STI.getRegisterInfo()->hasStackRealignment(MF);
+  adjustStack(MBB, MBBI, DL,
+              Realign ? calleeSavedAreaSize(MFI) : MFI.getStackSize(),
+              MachineInstr::FrameDestroy);
 }
 
 MachineBasicBlock::iterator AEONFrameLowering::eliminateCallFramePseudoInstr(

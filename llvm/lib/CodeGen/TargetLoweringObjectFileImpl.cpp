@@ -726,7 +726,15 @@ calcUniqueIDUpdateFlagsAndSize(const GlobalObject *GO, StringRef SectionName,
     return NextUniqueID++;
   }
 
-  if (Retain) {
+  // A retained global gets a section of its own, which relies on the
+  // ",unique," assembly feature (binutils 2.35). With an older GNU assembler
+  // there is neither that nor SHF_GNU_RETAIN, so the global simply goes into
+  // the named section like any other.
+  const bool CanUniqueRetained =
+      TM.getTargetTriple().isOSSolaris() ||
+      Ctx.getAsmInfo().useIntegratedAssembler() ||
+      Ctx.getAsmInfo().binutilsIsAtLeast(2, 35);
+  if (Retain && CanUniqueRetained) {
     if (TM.getTargetTriple().isOSSolaris())
       Flags |= ELF::SHF_SUNW_NODISCARD;
     else if (Ctx.getAsmInfo().useIntegratedAssembler() ||

@@ -23,6 +23,7 @@ AEONMCAsmInfo::AEONMCAsmInfo(const Triple & /*TheTriple*/,
   // builds the line table from .file/.loc and the frame table from .cfi_*,
   // but has no ".cfi_sections" (frame information therefore lands in
   // .eh_frame), no "discriminator" on .loc and no two-string .file.
+  BinutilsVersion = {2, 19};
   SupportsDebugInformation = true;
   SupportsCFISectionsDirective = false;
   SupportsExtendedDwarfLocDirective = false;
