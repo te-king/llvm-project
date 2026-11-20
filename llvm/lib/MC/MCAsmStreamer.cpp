@@ -2108,6 +2108,8 @@ void MCAsmStreamer::emitIdent(StringRef IdentString) {
 
 void MCAsmStreamer::emitCFISections(bool EH, bool Debug, bool SFrame) {
   MCStreamer::emitCFISections(EH, Debug, SFrame);
+  if (!MAI->supportsCFISectionsDirective())
+    return;
   OS << "\t.cfi_sections ";
   bool C = false;
   if (EH) {

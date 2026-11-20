@@ -393,6 +393,11 @@ protected:
   /// location is allowed.
   bool SupportsExtendedDwarfLocDirective = true;
 
+  /// True if the assembler understands ".cfi_sections". When it does not,
+  /// the directive is left out and frame information goes wherever the
+  /// assembler puts it by default (.eh_frame).
+  bool SupportsCFISectionsDirective = true;
+
   //===--- Prologue State ----------------------------------------------===//
 
   std::vector<MCCFIInstruction> InitialFrameState;
@@ -687,6 +692,10 @@ public:
   bool useParensForSpecifier() const { return UseParensForSpecifier; }
   bool supportsExtendedDwarfLocDirective() const {
     return SupportsExtendedDwarfLocDirective;
+  }
+
+  bool supportsCFISectionsDirective() const {
+    return SupportsCFISectionsDirective;
   }
 
   bool enableDwarfFileDirectoryDefault() const {

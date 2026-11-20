@@ -6,6 +6,9 @@
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/RegisterScavenging.h"
+#include "llvm/MC/MCContext.h"
+#include "llvm/MC/MCDwarf.h"
+#include "llvm/MC/MCRegisterInfo.h"
 #include "llvm/Target/TargetOptions.h"
 
 using namespace llvm;
@@ -105,16 +108,44 @@ void AEONFrameLowering::emitPrologue(MachineFunction &MF,
   adjustStack(MBB, MBBI, DL, -(int64_t)MFI.getStackSize(),
               MachineInstr::FrameSetup);
 
+  // Frame information for debuggers and unwinders. The canonical frame
+  // address is the stack pointer on entry.
+  bool EmitCFI = MF.needsFrameMoves();
+  const MCRegisterInfo *MRI = MF.getContext().getRegisterInfo();
+  auto BuildCFI = [&](const MCCFIInstruction &Inst) {
+    unsigned Index = MF.addFrameInst(Inst);
+    BuildMI(MBB, MBBI, DL, TII.get(TargetOpcode::CFI_INSTRUCTION))
+        .addCFIIndex(Index)
+        .setMIFlag(MachineInstr::FrameSetup);
+  };
+  if (EmitCFI && MFI.getStackSize())
+    BuildCFI(MCCFIInstruction::cfiDefCfaOffset(nullptr, MFI.getStackSize()));
+
+  // Step over the callee-saved stores, which directly follow. They are part
+  // of the prologue: mark them so, and attribute them to the function's
+  // opening line rather than to the first statement after them.
+  const std::vector<CalleeSavedInfo> &CSI = MFI.getCalleeSavedInfo();
+  for (unsigned I = 0, E = CSI.size(); I != E && MBBI != MBB.end(); ++I) {
+    MBBI->setFlag(MachineInstr::FrameSetup);
+    MBBI->setDebugLoc(DebugLoc());
+    ++MBBI;
+  }
+  if (EmitCFI)
+    for (const CalleeSavedInfo &CS : CSI)
+      BuildCFI(MCCFIInstruction::createOffset(
+          nullptr, MRI->getDwarfRegNum(CS.getReg(), true),
+          MFI.getObjectOffset(CS.getFrameIdx())));
+
   if (!hasFP(MF))
     return;
 
-  // Skip the callee-saved stores (r22 is one of them), then r22 = r1.
-  const std::vector<CalleeSavedInfo> &CSI = MFI.getCalleeSavedInfo();
-  for (unsigned I = 0, E = CSI.size(); I != E && MBBI != MBB.end(); ++I)
-    ++MBBI;
+  // r22 = r1 (r22 was one of the registers just saved).
   BuildMI(MBB, MBBI, DL, TII.get(AEON::MOV), AEON::R22)
       .addReg(AEON::R1)
       .setMIFlag(MachineInstr::FrameSetup);
+  if (EmitCFI)
+    BuildCFI(MCCFIInstruction::createDefCfaRegister(
+        nullptr, MRI->getDwarfRegNum(AEON::R22, true)));
 }
 
 void AEONFrameLowering::emitEpilogue(MachineFunction &MF,

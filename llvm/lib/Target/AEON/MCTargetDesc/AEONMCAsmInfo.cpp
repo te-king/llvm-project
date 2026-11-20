@@ -19,7 +19,14 @@ AEONMCAsmInfo::AEONMCAsmInfo(const Triple & /*TheTriple*/,
   // Instructions are 2, 3 or 4 bytes and may start at any address.
   MinInstAlignment = 1;
   MaxInstLength = 8;
-  SupportsDebugInformation = false;
+  // Debug information, shaped for the vendor assembler (binutils 2.19): it
+  // builds the line table from .file/.loc and the frame table from .cfi_*,
+  // but has no ".cfi_sections" (frame information therefore lands in
+  // .eh_frame), no "discriminator" on .loc and no two-string .file.
+  SupportsDebugInformation = true;
+  SupportsCFISectionsDirective = false;
+  SupportsExtendedDwarfLocDirective = false;
+  EnableDwarfFileDirectoryDefault = false;
   // There is no AEON assembly parser: inline and module-level assembly is
   // passed through to the external assembler as written.
   UseIntegratedAssembler = false;
