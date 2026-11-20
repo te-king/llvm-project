@@ -1,5 +1,6 @@
 #include "AEON.h"
 #include "AEONTargetMachine.h"
+#include "MCTargetDesc/AEONInstPrinter.h"
 #include "MCTargetDesc/AEONMCAsmInfo.h"
 #include "MCTargetDesc/AEONMCTargetDesc.h"
 #include "TargetInfo/AEONTargetInfo.h"
@@ -32,6 +33,11 @@ public:
   StringRef getPassName() const override { return "AEON Assembly Printer"; }
 
   void emitInstruction(const MachineInstr *MI) override;
+
+  bool PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
+                       const char *ExtraCode, raw_ostream &OS) override;
+  bool PrintAsmMemoryOperand(const MachineInstr *MI, unsigned OpNo,
+                             const char *ExtraCode, raw_ostream &OS) override;
 
 private:
   bool lowerOperand(const MachineOperand &MO, MCOperand &MCOp) const;
@@ -111,6 +117,49 @@ void AEONAsmPrinter::emitInstruction(const MachineInstr *MI) {
       OutMI.addOperand(MCOp);
   }
   EmitToStreamer(*OutStreamer, OutMI);
+}
+
+bool AEONAsmPrinter::PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
+                                     const char *ExtraCode, raw_ostream &OS) {
+  // The generic code handles the 'c' and 'n' modifiers on constants.
+  if (ExtraCode && ExtraCode[0])
+    return AsmPrinter::PrintAsmOperand(MI, OpNo, ExtraCode, OS);
+
+  const MachineOperand &MO = MI->getOperand(OpNo);
+  switch (MO.getType()) {
+  case MachineOperand::MO_Register:
+    OS << AEONInstPrinter::getRegisterName(MO.getReg());
+    return false;
+  case MachineOperand::MO_Immediate:
+    OS << MO.getImm();
+    return false;
+  case MachineOperand::MO_GlobalAddress:
+  case MachineOperand::MO_ExternalSymbol:
+  case MachineOperand::MO_BlockAddress:
+  case MachineOperand::MO_MachineBasicBlock: {
+    MCOperand MCOp;
+    lowerOperand(MO, MCOp);
+    MAI.printExpr(OS, *MCOp.getExpr());
+    return false;
+  }
+  default:
+    return true;
+  }
+}
+
+bool AEONAsmPrinter::PrintAsmMemoryOperand(const MachineInstr *MI,
+                                           unsigned OpNo,
+                                           const char *ExtraCode,
+                                           raw_ostream &OS) {
+  if (ExtraCode && ExtraCode[0])
+    return true;
+  const MachineOperand &Base = MI->getOperand(OpNo);
+  const MachineOperand &Disp = MI->getOperand(OpNo + 1);
+  if (!Base.isReg() || !Disp.isImm())
+    return true;
+  OS << Disp.getImm() << '(' << AEONInstPrinter::getRegisterName(Base.getReg())
+     << ')';
+  return false;
 }
 
 char AEONAsmPrinter::ID = 0;

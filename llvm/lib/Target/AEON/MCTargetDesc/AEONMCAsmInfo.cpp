@@ -20,6 +20,9 @@ AEONMCAsmInfo::AEONMCAsmInfo(const Triple & /*TheTriple*/,
   MinInstAlignment = 1;
   MaxInstLength = 8;
   SupportsDebugInformation = false;
+  // There is no AEON assembly parser: inline and module-level assembly is
+  // passed through to the external assembler as written.
+  UseIntegratedAssembler = false;
   ExceptionsType = ExceptionHandling::DwarfCFI;
 }
 

@@ -630,3 +630,78 @@ SDValue AEONTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
 
   return Chain;
 }
+
+//===----------------------------------------------------------------------===//
+// Inline assembly
+//===----------------------------------------------------------------------===//
+
+// Constraint letters follow the vendor GCC port:
+//   r  any general purpose register
+//   I  signed 16-bit constant      (b.addi, b.xori, b.muli, b.sf*i)
+//   K  unsigned 16-bit constant    (b.andi, b.ori, b.movhi)
+//   L  unsigned 5-bit constant     (shift amounts)
+//   O  the constant zero
+// plus the generic ones (m, i, n, {rN}, ...).
+TargetLowering::ConstraintType
+AEONTargetLowering::getConstraintType(StringRef Constraint) const {
+  if (Constraint.size() == 1) {
+    switch (Constraint[0]) {
+    default:
+      break;
+    case 'r':
+      return C_RegisterClass;
+    case 'I':
+    case 'K':
+    case 'L':
+    case 'O':
+      return C_Immediate;
+    }
+  }
+  return TargetLowering::getConstraintType(Constraint);
+}
+
+std::pair<unsigned, const TargetRegisterClass *>
+AEONTargetLowering::getRegForInlineAsmConstraint(const TargetRegisterInfo *TRI,
+                                                 StringRef Constraint,
+                                                 MVT VT) const {
+  if (Constraint == "r")
+    return std::make_pair(0U, &AEON::GPRRegClass);
+  // {rN} is resolved against the register names by the generic code.
+  return TargetLowering::getRegForInlineAsmConstraint(TRI, Constraint, VT);
+}
+
+void AEONTargetLowering::LowerAsmOperandForConstraint(
+    SDValue Op, StringRef Constraint, std::vector<SDValue> &Ops,
+    SelectionDAG &DAG) const {
+  if (Constraint.size() == 1) {
+    bool Known = true;
+    bool Fits = false;
+    auto *C = dyn_cast<ConstantSDNode>(Op);
+    int64_t Val = C ? C->getSExtValue() : 0;
+    switch (Constraint[0]) {
+    default:
+      Known = false;
+      break;
+    case 'I':
+      Fits = C && isInt<16>(Val);
+      break;
+    case 'K':
+      Fits = C && isUInt<16>(C->getZExtValue());
+      Val = C ? C->getZExtValue() : 0;
+      break;
+    case 'L':
+      Fits = C && isUInt<5>(C->getZExtValue());
+      break;
+    case 'O':
+      Fits = C && Val == 0;
+      break;
+    }
+    if (Known) {
+      // Leaving Ops empty reports an invalid operand for the constraint.
+      if (Fits)
+        Ops.push_back(DAG.getSignedTargetConstant(Val, SDLoc(Op), MVT::i32));
+      return;
+    }
+  }
+  TargetLowering::LowerAsmOperandForConstraint(Op, Constraint, Ops, DAG);
+}

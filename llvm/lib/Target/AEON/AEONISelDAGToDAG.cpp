@@ -21,6 +21,10 @@ public:
   AEONDAGToDAGISel() = delete;
   explicit AEONDAGToDAGISel(AEONTargetMachine &TM) : SelectionDAGISel(TM) {}
 
+  bool SelectInlineAsmMemoryOperand(const SDValue &Op,
+                                    InlineAsm::ConstraintCode ConstraintID,
+                                    std::vector<SDValue> &OutOps) override;
+
 private:
 #include "AEONGenDAGISel.inc"
 
@@ -88,6 +92,27 @@ bool AEONDAGToDAGISel::selectAddr(SDValue Addr, SDValue &Base, SDValue &Disp,
   Base = Addr;
   Disp = CurDAG->getTargetConstant(0, DL, MVT::i32);
   return true;
+}
+
+// A memory operand of an inline assembly statement is a base register and a
+// displacement, printed as "disp(reg)". The access size is not known here, so
+// a displacement is folded only when it suits a word access.
+bool AEONDAGToDAGISel::SelectInlineAsmMemoryOperand(
+    const SDValue &Op, InlineAsm::ConstraintCode ConstraintID,
+    std::vector<SDValue> &OutOps) {
+  switch (ConstraintID) {
+  default:
+    return true;
+  case InlineAsm::ConstraintCode::m:
+  case InlineAsm::ConstraintCode::o:
+  case InlineAsm::ConstraintCode::Q:
+    break;
+  }
+  SDValue Base, Disp;
+  selectAddr(Op, Base, Disp, 4);
+  OutOps.push_back(Base);
+  OutOps.push_back(Disp);
+  return false;
 }
 
 void AEONDAGToDAGISel::Select(SDNode *N) {
