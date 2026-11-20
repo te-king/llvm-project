@@ -14,3 +14,9 @@ def RetCC_AEON : CallingConv<[
 ]>;
 
 def CSR : CalleeSavedRegs<(add R9, (sequence "R%i", 10, 22))>;
+
+// An interrupt handler may be entered at any point of the interrupted code,
+// so every register it changes has to be put back, the ones a normal function
+// may freely use included.
+def CSR_Interrupt : CalleeSavedRegs<(add R9, (sequence "R%i", 2, 8),
+                                         (sequence "R%i", 10, 31))>;

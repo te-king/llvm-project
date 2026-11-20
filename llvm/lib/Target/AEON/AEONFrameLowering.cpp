@@ -83,7 +83,15 @@ void AEONFrameLowering::processFunctionBeforeFrameFinalized(
 
 void AEONFrameLowering::emitPrologue(MachineFunction &MF,
                                      MachineBasicBlock &MBB) const {
+  // A naked function is exactly the assembly its body contains.
+  if (MF.getFunction().hasFnAttribute(Attribute::Naked))
+    return;
   MachineFrameInfo &MFI = MF.getFrameInfo();
+  // The scratch register used for a large stack adjustment is not free on
+  // entry to an interrupt handler.
+  if (MF.getFunction().hasFnAttribute("interrupt") &&
+      !isInt<16>(MFI.getStackSize() + 8))
+    report_fatal_error("AEON: interrupt handler frame too large");
   // Keep the stack pointer 8-byte aligned in every function, including ones
   // that make no calls the compiler can see: inline assembly may call out,
   // and an interrupt handler may run on top of any frame.
@@ -111,6 +119,8 @@ void AEONFrameLowering::emitPrologue(MachineFunction &MF,
 
 void AEONFrameLowering::emitEpilogue(MachineFunction &MF,
                                      MachineBasicBlock &MBB) const {
+  if (MF.getFunction().hasFnAttribute(Attribute::Naked))
+    return;
   const MachineFrameInfo &MFI = MF.getFrameInfo();
   const AEONInstrInfo &TII = *STI.getInstrInfo();
   MachineBasicBlock::iterator MBBI = MBB.getFirstTerminator();

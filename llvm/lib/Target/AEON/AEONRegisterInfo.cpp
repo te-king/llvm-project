@@ -20,7 +20,9 @@ using namespace llvm;
 AEONRegisterInfo::AEONRegisterInfo() : AEONGenRegisterInfo(AEON::R9) {}
 
 const MCPhysReg *
-AEONRegisterInfo::getCalleeSavedRegs(const MachineFunction * /*MF*/) const {
+AEONRegisterInfo::getCalleeSavedRegs(const MachineFunction *MF) const {
+  if (MF && MF->getFunction().hasFnAttribute("interrupt"))
+    return CSR_Interrupt_SaveList;
   return CSR_SaveList;
 }
 

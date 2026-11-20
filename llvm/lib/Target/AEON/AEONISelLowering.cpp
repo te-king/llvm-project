@@ -104,9 +104,11 @@ AEONTargetLowering::AEONTargetLowering(const TargetMachine &TM,
   // the only thing an atomic operation can race with is an interrupt handler.
   // Aligned loads and stores of up to 32 bits are single instructions and
   // need nothing extra. Read-modify-write and compare-exchange operations are
-  // done with interrupts masked (see lowerAtomicRMW), which requires
-  // supervisor mode. Wider atomics become __atomic_* library calls.
-  setMaxAtomicSizeInBitsSupported(32);
+  // done with interrupts masked (see buildMaskedAtomic), which requires
+  // supervisor mode. So is every 64-bit atomic access, loads and stores
+  // included, because its two halves must not be separated by an interrupt.
+  // Wider atomics become __atomic_* library calls.
+  setMaxAtomicSizeInBitsSupported(64);
   setOperationAction(ISD::ATOMIC_LOAD, MVT::i32, Custom);
   setOperationAction(ISD::ATOMIC_STORE, MVT::i32, Custom);
   for (unsigned Opc :
@@ -114,7 +116,10 @@ AEONTargetLowering::AEONTargetLowering(const TargetMachine &TM,
         ISD::ATOMIC_LOAD_SUB, ISD::ATOMIC_LOAD_AND, ISD::ATOMIC_LOAD_OR,
         ISD::ATOMIC_LOAD_XOR, ISD::ATOMIC_LOAD_NAND, ISD::ATOMIC_LOAD_MIN,
         ISD::ATOMIC_LOAD_MAX, ISD::ATOMIC_LOAD_UMIN, ISD::ATOMIC_LOAD_UMAX})
-    setOperationAction(Opc, MVT::i32, Custom);
+    for (MVT VT : {MVT::i32, MVT::i64})
+      setOperationAction(Opc, VT, Custom);
+  setOperationAction(ISD::ATOMIC_LOAD, MVT::i64, Custom);
+  setOperationAction(ISD::ATOMIC_STORE, MVT::i64, Custom);
   // Nothing to synchronise with on a single processor.
   setOperationAction(ISD::ATOMIC_FENCE, MVT::Other, Custom);
 
@@ -391,6 +396,9 @@ SDValue AEONTargetLowering::lowerVASTART(SDValue Op, SelectionDAG &DAG) const {
 static const unsigned SPR_SR = 17;
 static const uint32_t SR_IRQ_ENABLE_BITS = 0x6;
 
+static std::pair<SDValue, SDValue> buildMaskedAtomic(SDNode *Node,
+                                                     SelectionDAG &DAG);
+
 SDValue AEONTargetLowering::lowerAtomicLoad(SDValue Op,
                                             SelectionDAG &DAG) const {
   auto *N = cast<AtomicSDNode>(Op);
@@ -409,6 +417,8 @@ SDValue AEONTargetLowering::lowerAtomicStore(SDValue Op,
   auto *N = cast<AtomicSDNode>(Op);
   SDLoc DL(Op);
   EVT MemVT = N->getMemoryVT();
+  if (MemVT == MVT::i64)
+    return buildMaskedAtomic(N, DAG).second;
   if (MemVT == MVT::i32)
     return DAG.getStore(N->getChain(), DL, N->getVal(), N->getBasePtr(),
                         N->getPointerInfo(), N->getAlign());
@@ -427,12 +437,17 @@ SDValue AEONTargetLowering::lowerAtomicStore(SDValue Op,
 // Restoring SR also restores the condition and carry flags it holds. That is
 // harmless: this backend never keeps the flag live from one instruction to
 // the next (compares are fused with their branch or conditional move) and
-// does not use the carry.
-SDValue AEONTargetLowering::lowerAtomicRMW(SDValue Op,
-                                           SelectionDAG &DAG) const {
-  auto *N = cast<AtomicSDNode>(Op);
-  SDLoc DL(Op);
+// only uses the carry inside the fused 64-bit add/subtract instructions.
+//
+// Sub-word values are handled in a 32-bit register; 64-bit ones as i64, which
+// the legalizer then splits into halves inside the masked region.
+static std::pair<SDValue, SDValue> buildMaskedAtomic(SDNode *Node,
+                                                     SelectionDAG &DAG) {
+  auto *N = cast<AtomicSDNode>(Node);
+  SDLoc DL(N);
   EVT MemVT = N->getMemoryVT();
+  MVT VT = MemVT == MVT::i64 ? MVT::i64 : MVT::i32;
+  bool Full = MemVT == VT;
   SDValue Ptr = N->getBasePtr();
   SDValue SPR = DAG.getTargetConstant(SPR_SR, DL, MVT::i32);
 
@@ -446,24 +461,29 @@ SDValue AEONTargetLowering::lowerAtomicRMW(SDValue Op,
                               Saved.getValue(1), Masked, SPR);
 
   // The old value, zero-extended from the memory width.
-  SDValue Old =
-      MemVT == MVT::i32
-          ? DAG.getLoad(MVT::i32, DL, Chain, Ptr, N->getPointerInfo(),
-                        N->getAlign())
-          : DAG.getExtLoad(ISD::ZEXTLOAD, DL, MVT::i32, Chain, Ptr,
-                           N->getPointerInfo(), MemVT, N->getAlign());
+  SDValue Old;
+  if (N->getOpcode() != ISD::ATOMIC_STORE)
+    Old = Full ? DAG.getLoad(VT, DL, Chain, Ptr, N->getPointerInfo(),
+                             N->getAlign())
+               : DAG.getExtLoad(ISD::ZEXTLOAD, DL, VT, Chain, Ptr,
+                                N->getPointerInfo(), MemVT, N->getAlign());
 
   // Operands narrower than a register arrive with unspecified upper bits.
-  auto ZExt = [&](SDValue V) { return DAG.getZeroExtendInReg(V, DL, MemVT); };
+  auto ZExt = [&](SDValue V) {
+    return Full ? V : DAG.getZeroExtendInReg(V, DL, MemVT);
+  };
   auto SExt = [&](SDValue V) {
-    return MemVT == MVT::i32
-               ? V
-               : DAG.getNode(ISD::SIGN_EXTEND_INREG, DL, MVT::i32, V,
-                             DAG.getValueType(MemVT));
+    return Full ? V
+                : DAG.getNode(ISD::SIGN_EXTEND_INREG, DL, VT, V,
+                              DAG.getValueType(MemVT));
   };
 
   SDValue New;
-  if (N->getOpcode() == ISD::ATOMIC_CMP_SWAP) {
+  if (N->getOpcode() == ISD::ATOMIC_LOAD) {
+    // Only reached for 64 bits: the two halves must be read together.
+  } else if (N->getOpcode() == ISD::ATOMIC_STORE) {
+    New = N->getVal();
+  } else if (N->getOpcode() == ISD::ATOMIC_CMP_SWAP) {
     SDValue Expected = ZExt(N->getOperand(2));
     New = DAG.getSelectCC(DL, Old, Expected, N->getOperand(3), Old,
                           ISD::SETEQ);
@@ -474,51 +494,57 @@ SDValue AEONTargetLowering::lowerAtomicRMW(SDValue Op,
       New = Val;
       break;
     case ISD::ATOMIC_LOAD_ADD:
-      New = DAG.getNode(ISD::ADD, DL, MVT::i32, Old, Val);
+      New = DAG.getNode(ISD::ADD, DL, VT, Old, Val);
       break;
     case ISD::ATOMIC_LOAD_SUB:
-      New = DAG.getNode(ISD::SUB, DL, MVT::i32, Old, Val);
+      New = DAG.getNode(ISD::SUB, DL, VT, Old, Val);
       break;
     case ISD::ATOMIC_LOAD_AND:
-      New = DAG.getNode(ISD::AND, DL, MVT::i32, Old, Val);
+      New = DAG.getNode(ISD::AND, DL, VT, Old, Val);
       break;
     case ISD::ATOMIC_LOAD_OR:
-      New = DAG.getNode(ISD::OR, DL, MVT::i32, Old, Val);
+      New = DAG.getNode(ISD::OR, DL, VT, Old, Val);
       break;
     case ISD::ATOMIC_LOAD_XOR:
-      New = DAG.getNode(ISD::XOR, DL, MVT::i32, Old, Val);
+      New = DAG.getNode(ISD::XOR, DL, VT, Old, Val);
       break;
     case ISD::ATOMIC_LOAD_NAND:
-      New = DAG.getNOT(DL, DAG.getNode(ISD::AND, DL, MVT::i32, Old, Val),
-                       MVT::i32);
+      New = DAG.getNOT(DL, DAG.getNode(ISD::AND, DL, VT, Old, Val), VT);
       break;
     case ISD::ATOMIC_LOAD_MIN:
-      New = DAG.getNode(ISD::SMIN, DL, MVT::i32, SExt(Old), SExt(Val));
+      New = DAG.getNode(ISD::SMIN, DL, VT, SExt(Old), SExt(Val));
       break;
     case ISD::ATOMIC_LOAD_MAX:
-      New = DAG.getNode(ISD::SMAX, DL, MVT::i32, SExt(Old), SExt(Val));
+      New = DAG.getNode(ISD::SMAX, DL, VT, SExt(Old), SExt(Val));
       break;
     case ISD::ATOMIC_LOAD_UMIN:
-      New = DAG.getNode(ISD::UMIN, DL, MVT::i32, Old, ZExt(Val));
+      New = DAG.getNode(ISD::UMIN, DL, VT, Old, ZExt(Val));
       break;
     case ISD::ATOMIC_LOAD_UMAX:
-      New = DAG.getNode(ISD::UMAX, DL, MVT::i32, Old, ZExt(Val));
+      New = DAG.getNode(ISD::UMAX, DL, VT, Old, ZExt(Val));
       break;
     default:
       llvm_unreachable("unexpected atomic operation");
     }
   }
 
-  SDValue Store =
-      MemVT == MVT::i32
-          ? DAG.getStore(Old.getValue(1), DL, New, Ptr, N->getPointerInfo(),
-                         N->getAlign())
-          : DAG.getTruncStore(Old.getValue(1), DL, New, Ptr,
-                              N->getPointerInfo(), MemVT, N->getAlign());
+  SDValue StoreChain = Old ? Old.getValue(1) : Chain;
+  if (New)
+    StoreChain =
+        Full ? DAG.getStore(StoreChain, DL, New, Ptr, N->getPointerInfo(),
+                            N->getAlign())
+             : DAG.getTruncStore(StoreChain, DL, New, Ptr, N->getPointerInfo(),
+                                 MemVT, N->getAlign());
 
   SDValue Restore =
-      DAG.getNode(AEONISD::MTSPR, DL, MVT::Other, Store, Saved, SPR);
-  return DAG.getMergeValues({Old, Restore}, DL);
+      DAG.getNode(AEONISD::MTSPR, DL, MVT::Other, StoreChain, Saved, SPR);
+  return {Old, Restore};
+}
+
+SDValue AEONTargetLowering::lowerAtomicRMW(SDValue Op,
+                                           SelectionDAG &DAG) const {
+  auto [Old, Chain] = buildMaskedAtomic(Op.getNode(), DAG);
+  return DAG.getMergeValues({Old, Chain}, SDLoc(Op));
 }
 
 //===----------------------------------------------------------------------===//
@@ -533,6 +559,25 @@ void AEONTargetLowering::ReplaceNodeResults(SDNode *N,
                                             SelectionDAG &DAG) const {
   unsigned Opc;
   switch (N->getOpcode()) {
+  case ISD::ATOMIC_LOAD:
+  case ISD::ATOMIC_SWAP:
+  case ISD::ATOMIC_CMP_SWAP:
+  case ISD::ATOMIC_LOAD_ADD:
+  case ISD::ATOMIC_LOAD_SUB:
+  case ISD::ATOMIC_LOAD_AND:
+  case ISD::ATOMIC_LOAD_OR:
+  case ISD::ATOMIC_LOAD_XOR:
+  case ISD::ATOMIC_LOAD_NAND:
+  case ISD::ATOMIC_LOAD_MIN:
+  case ISD::ATOMIC_LOAD_MAX:
+  case ISD::ATOMIC_LOAD_UMIN:
+  case ISD::ATOMIC_LOAD_UMAX: {
+    // 64-bit atomics, done with interrupts masked.
+    auto [Old, Chain] = buildMaskedAtomic(N, DAG);
+    Results.push_back(Old);
+    Results.push_back(Chain);
+    return;
+  }
   case ISD::ADD:
     Opc = AEONISD::ADD64;
     break;
@@ -564,6 +609,9 @@ SDValue AEONTargetLowering::LowerFormalArguments(
   MachineFunction &MF = DAG.getMachineFunction();
   MachineFrameInfo &MFI = MF.getFrameInfo();
   MachineRegisterInfo &MRI = MF.getRegInfo();
+
+  if (MF.getFunction().hasFnAttribute("interrupt") && !Ins.empty())
+    report_fatal_error("AEON: an interrupt handler cannot take arguments");
 
   SmallVector<CCValAssign, 16> ArgLocs;
   CCState CCInfo(CallConv, IsVarArg, MF, ArgLocs, *DAG.getContext());
@@ -650,6 +698,14 @@ AEONTargetLowering::LowerReturn(SDValue Chain, CallingConv::ID CallConv,
   RetOps[0] = Chain;
   if (Glue.getNode())
     RetOps.push_back(Glue);
+
+  // An interrupt handler returns with b.rfe, which also restores the
+  // supervision register the exception saved.
+  if (DAG.getMachineFunction().getFunction().hasFnAttribute("interrupt")) {
+    if (!RVLocs.empty())
+      report_fatal_error("AEON: an interrupt handler cannot return a value");
+    return DAG.getNode(AEONISD::RFE_GLUE, DL, MVT::Other, RetOps);
+  }
   return DAG.getNode(AEONISD::RET_GLUE, DL, MVT::Other, RetOps);
 }
 
@@ -681,6 +737,7 @@ SDValue AEONTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   // from this frame: all of its arguments are in registers and none of them
   // is a by-value copy that lives here.
   bool IsTailCall = CLI.IsTailCall && NumBytes == 0 &&
+                    !MF.getFunction().hasFnAttribute("interrupt") &&
                     CallConv == MF.getFunction().getCallingConv() &&
                     none_of(Outs, [](const ISD::OutputArg &O) {
                       return O.Flags.isByVal();

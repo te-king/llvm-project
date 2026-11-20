@@ -35,6 +35,8 @@ def AEONcall     : SDNode<"AEONISD::CALL", SDT_AEONCall,
                            SDNPVariadic]>;
 def AEONret      : SDNode<"AEONISD::RET_GLUE", SDTNone,
                           [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
+def AEONrfe      : SDNode<"AEONISD::RFE_GLUE", SDTNone,
+                          [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
 def AEONbrcc     : SDNode<"AEONISD::BR_CC", SDT_AEONBrCC, [SDNPHasChain]>;
 def AEONselectcc : SDNode<"AEONISD::SELECT_CC", SDT_AEONSelectCC>;
 def SDT_AEONMfspr : SDTypeProfile<1, 1, [SDTCisVT<0, i32>, SDTCisVT<1, i32>]>;
@@ -358,6 +360,11 @@ let hasSideEffects = 1 in {
 
 let isReturn = 1, isTerminator = 1, isBarrier = 1 in
 def RET : AEONInst<(outs), (ins), "b.jr\tr9", [(AEONret)]>;
+
+// Return from an interrupt handler: pc and the supervision register come
+// back from the exception save registers.
+let isReturn = 1, isTerminator = 1, isBarrier = 1 in
+def RFE : AEONInst<(outs), (ins), "b.rfe", [(AEONrfe)]>;
 
 def TRAP : AEONInst<(outs), (ins), "b.trap\t0", [(trap)]>;
 
