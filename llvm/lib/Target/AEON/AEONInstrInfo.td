@@ -1,0 +1,261 @@
+//===-- AEONInstrInfo.td - AEON R2 instructions ------------*- tablegen -*-===//
+//
+// Only the integer core is described. Mnemonics, operand order and immediate
+// ranges were measured against the vendor assembler; "b." mnemonics let it
+// choose the shortest encoding and "l.b<cc>" are its relaxing compare-and-
+// branch forms.
+//
+//===----------------------------------------------------------------------===//
+
+//===----------------------------------------------------------------------===//
+// Target-specific DAG nodes
+//===----------------------------------------------------------------------===//
+
+def SDT_AEONCallSeqStart : SDCallSeqStart<[SDTCisVT<0, i32>, SDTCisVT<1, i32>]>;
+def SDT_AEONCallSeqEnd   : SDCallSeqEnd<[SDTCisVT<0, i32>, SDTCisVT<1, i32>]>;
+def SDT_AEONCall         : SDTypeProfile<0, -1, [SDTCisVT<0, i32>]>;
+def SDT_AEONBrCC         : SDTypeProfile<0, 4, [SDTCisVT<0, OtherVT>,
+                                                SDTCisVT<1, i32>,
+                                                SDTCisVT<2, i32>,
+                                                SDTCisVT<3, i32>]>;
+def SDT_AEONSelectCC     : SDTypeProfile<1, 5, [SDTCisVT<0, i32>,
+                                                SDTCisVT<1, i32>,
+                                                SDTCisVT<2, i32>,
+                                                SDTCisVT<3, i32>,
+                                                SDTCisVT<4, i32>,
+                                                SDTCisVT<5, i32>]>;
+
+def callseq_start : SDNode<"ISD::CALLSEQ_START", SDT_AEONCallSeqStart,
+                           [SDNPHasChain, SDNPOutGlue]>;
+def callseq_end   : SDNode<"ISD::CALLSEQ_END", SDT_AEONCallSeqEnd,
+                           [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue]>;
+
+def AEONcall     : SDNode<"AEONISD::CALL", SDT_AEONCall,
+                          [SDNPHasChain, SDNPOptInGlue, SDNPOutGlue,
+                           SDNPVariadic]>;
+def AEONret      : SDNode<"AEONISD::RET_GLUE", SDTNone,
+                          [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
+def AEONbrcc     : SDNode<"AEONISD::BR_CC", SDT_AEONBrCC, [SDNPHasChain]>;
+def AEONselectcc : SDNode<"AEONISD::SELECT_CC", SDT_AEONSelectCC>;
+def AEONhi       : SDNode<"AEONISD::HI", SDTIntUnaryOp>;
+def AEONlo       : SDNode<"AEONISD::LO", SDTIntUnaryOp>;
+
+//===----------------------------------------------------------------------===//
+// Operands and predicates
+//===----------------------------------------------------------------------===//
+
+def simm16 : Operand<i32>, ImmLeaf<i32, [{ return isInt<16>(Imm); }]>;
+def uimm16 : Operand<i32>, ImmLeaf<i32, [{ return isUInt<16>(Imm); }]>;
+def uimm5  : Operand<i32>, ImmLeaf<i32, [{ return isUInt<5>(Imm); }]>;
+
+// A constant whose low 16 bits are zero: a single b.movhi.
+def immhi16 : ImmLeaf<i32, [{ return (Imm & 0xffff) == 0; }]>;
+
+def LO16 : SDNodeXForm<imm, [{
+  return CurDAG->getTargetConstant(N->getZExtValue() & 0xffff, SDLoc(N),
+                                   MVT::i32);
+}]>;
+def HI16 : SDNodeXForm<imm, [{
+  return CurDAG->getTargetConstant((N->getZExtValue() >> 16) & 0xffff,
+                                   SDLoc(N), MVT::i32);
+}]>;
+
+def brtarget   : Operand<OtherVT>;
+def calltarget : Operand<i32>;
+
+def ccop : Operand<i32> {
+  let PrintMethod = "printCCOperand";
+}
+
+// base register + signed 16-bit displacement, printed "disp(base)". The
+// assembler requires the displacement of halfword/word accesses to be a
+// multiple of the access size, hence one selector per size.
+def memri : Operand<i32> {
+  let PrintMethod = "printMemOperand";
+  let MIOperandInfo = (ops GPR:$base, i32imm:$disp);
+}
+def addr8  : ComplexPattern<i32, 2, "selectAddr8">;
+def addr16 : ComplexPattern<i32, 2, "selectAddr16">;
+def addr32 : ComplexPattern<i32, 2, "selectAddr32">;
+
+//===----------------------------------------------------------------------===//
+// Instruction classes
+//===----------------------------------------------------------------------===//
+
+class AEONInst<dag outs, dag ins, string asmstr, list<dag> pattern>
+    : Instruction {
+  let Namespace = "AEON";
+  let OutOperandList = outs;
+  let InOperandList = ins;
+  let AsmString = asmstr;
+  let Pattern = pattern;
+  // Encodings are 2, 3 or 4 bytes and are chosen by the assembler.
+  let Size = 4;
+}
+
+class Pseudo<dag outs, dag ins, list<dag> pattern>
+    : AEONInst<outs, ins, "", pattern> {
+  let isPseudo = 1;
+  let isCodeGenOnly = 1;
+}
+
+class ALU_rr<string mnemonic, SDPatternOperator op>
+    : AEONInst<(outs GPR:$rd), (ins GPR:$ra, GPR:$rb),
+               !strconcat(mnemonic, "\t$rd,$ra,$rb"),
+               [(set GPR:$rd, (op GPR:$ra, GPR:$rb))]>;
+
+class ALU_ri<string mnemonic, SDPatternOperator op, Operand immty>
+    : AEONInst<(outs GPR:$rd), (ins GPR:$ra, immty:$imm),
+               !strconcat(mnemonic, "\t$rd,$ra,$imm"),
+               [(set GPR:$rd, (op GPR:$ra, immty:$imm))]>;
+
+class Ext<string mnemonic, ValueType vt>
+    : AEONInst<(outs GPR:$rd), (ins GPR:$ra),
+               !strconcat(mnemonic, "\t$rd,$ra"),
+               [(set GPR:$rd, (sext_inreg GPR:$ra, vt))]>;
+
+class Load<string mnemonic, PatFrag op, ComplexPattern addr>
+    : AEONInst<(outs GPR:$rd), (ins memri:$addr),
+               !strconcat(mnemonic, "\t$rd,$addr"),
+               [(set GPR:$rd, (op addr:$addr))]> {
+  let canFoldAsLoad = 1;
+  let mayLoad = 1;
+}
+
+class Store<string mnemonic, PatFrag op, ComplexPattern addr>
+    : AEONInst<(outs), (ins GPR:$rs, memri:$addr),
+               !strconcat(mnemonic, "\t$addr,$rs"),
+               [(op GPR:$rs, addr:$addr)]> {
+  let mayStore = 1;
+}
+
+//===----------------------------------------------------------------------===//
+// Arithmetic and logic
+//===----------------------------------------------------------------------===//
+
+let isCommutable = 1 in {
+  def ADD : ALU_rr<"b.add", add>;
+  def AND : ALU_rr<"b.and", and>;
+  def OR  : ALU_rr<"b.or", or>;
+  def XOR : ALU_rr<"b.xor", xor>;
+  def MUL : ALU_rr<"b.mul", mul>;
+}
+def SUB  : ALU_rr<"b.sub", sub>;
+def SLL  : ALU_rr<"b.sll", shl>;
+def SRL  : ALU_rr<"b.srl", srl>;
+def SRA  : ALU_rr<"b.sra", sra>;
+def DIV  : ALU_rr<"b.div", sdiv>;
+def DIVU : ALU_rr<"b.divu", udiv>;
+
+let isReMaterializable = 1 in {
+  def ADDI : ALU_ri<"b.addi", add, simm16>;
+  def ORI  : ALU_ri<"b.ori", or, uimm16>;
+}
+def ANDI : ALU_ri<"b.andi", and, uimm16>;
+def XORI : ALU_ri<"b.xori", xor, simm16>;
+def MULI : ALU_ri<"b.muli", mul, simm16>;
+def SLLI : ALU_ri<"b.slli", shl, uimm5>;
+def SRLI : ALU_ri<"b.srli", srl, uimm5>;
+def SRAI : ALU_ri<"b.srai", sra, uimm5>;
+
+def EXTBS : Ext<"b.extbs", i8>;
+def EXTHS : Ext<"b.exths", i16>;
+
+let isMoveReg = 1 in
+def MOV : AEONInst<(outs GPR:$rd), (ins GPR:$ra), "b.mov\t$rd,$ra", []>;
+
+// rd = imm << 16. The operand is either a 16-bit constant or _hi(symbol).
+let isReMaterializable = 1, isAsCheapAsAMove = 1 in
+def MOVHI : AEONInst<(outs GPR:$rd), (ins i32imm:$imm), "b.movhi\t$rd,$imm",
+                     []>;
+
+//===----------------------------------------------------------------------===//
+// Constants
+//===----------------------------------------------------------------------===//
+
+def : Pat<(i32 simm16:$imm), (ADDI (i32 R0), simm16:$imm)>;
+def : Pat<(i32 uimm16:$imm), (ORI (i32 R0), uimm16:$imm)>;
+def : Pat<(i32 immhi16:$imm), (MOVHI (HI16 imm:$imm))>;
+def : Pat<(i32 imm:$imm), (ORI (MOVHI (HI16 imm:$imm)), (LO16 imm:$imm))>;
+
+//===----------------------------------------------------------------------===//
+// Symbol addresses: b.movhi rd,_hi(sym) ; b.addi rd,rd,_lo(sym)
+//===----------------------------------------------------------------------===//
+
+multiclass SymbolAddr<SDNode kind> {
+  def : Pat<(AEONhi kind:$sym), (MOVHI kind:$sym)>;
+  def : Pat<(add GPR:$hi, (AEONlo kind:$sym)), (ADDI GPR:$hi, kind:$sym)>;
+}
+defm : SymbolAddr<tglobaladdr>;
+defm : SymbolAddr<texternalsym>;
+defm : SymbolAddr<tblockaddress>;
+defm : SymbolAddr<tjumptable>;
+defm : SymbolAddr<tconstpool>;
+
+//===----------------------------------------------------------------------===//
+// Memory
+//===----------------------------------------------------------------------===//
+
+def LWZ : Load<"b.lwz", load, addr32>;
+def LHZ : Load<"b.lhz", zextloadi16, addr16>;
+def LHS : Load<"b.lhs", sextloadi16, addr16>;
+def LBZ : Load<"b.lbz", zextloadi8, addr8>;
+def LBS : Load<"b.lbs", sextloadi8, addr8>;
+
+def : Pat<(extloadi16 addr16:$addr), (LHZ addr16:$addr)>;
+def : Pat<(extloadi8 addr8:$addr), (LBZ addr8:$addr)>;
+
+def SW : Store<"b.sw", store, addr32>;
+def SH : Store<"b.sh", truncstorei16, addr16>;
+def SB : Store<"b.sb", truncstorei8, addr8>;
+
+//===----------------------------------------------------------------------===//
+// Control flow
+//===----------------------------------------------------------------------===//
+
+let isBranch = 1, isTerminator = 1 in {
+  let isBarrier = 1 in
+  def J : AEONInst<(outs), (ins brtarget:$target), "b.j\t$target",
+                   [(br bb:$target)]>;
+
+  // Compare-and-branch. The assembler turns this into a fused compare-branch
+  // when the target is near and into "b.sf<cc>; b.bf" otherwise, so the
+  // condition flag must be treated as clobbered.
+  def BCC : AEONInst<(outs),
+                     (ins ccop:$cc, GPR:$ra, GPR:$rb, brtarget:$target),
+                     "l.b${cc}\t$ra,$rb,$target",
+                     [(AEONbrcc bb:$target, timm:$cc, GPR:$ra, GPR:$rb)]>;
+
+  let isBarrier = 1, isIndirectBranch = 1 in
+  def JR : AEONInst<(outs), (ins GPR:$ra), "b.jr\t$ra", [(brind GPR:$ra)]>;
+}
+
+// rd = (ra <cc> rb) ? rt : rf, as a compare that sets the flag followed by a
+// conditional move.
+def SELECT_CC : AEONInst<(outs GPR:$rd),
+                         (ins ccop:$cc, GPR:$ra, GPR:$rb, GPR:$rt, GPR:$rf),
+                         "b.sf${cc}\t$ra,$rb\n\tb.cmov\t$rd,$rt,$rf",
+                         [(set GPR:$rd, (AEONselectcc timm:$cc, GPR:$ra,
+                                         GPR:$rb, GPR:$rt, GPR:$rf))]> {
+  let Size = 8;
+}
+
+let isCall = 1, Defs = [R9] in {
+  def JAL  : AEONInst<(outs), (ins calltarget:$target), "b.jal\t$target", []>;
+  def JALR : AEONInst<(outs), (ins GPR:$ra), "b.jalr\t$ra",
+                      [(AEONcall GPR:$ra)]>;
+}
+def : Pat<(AEONcall tglobaladdr:$dst), (JAL tglobaladdr:$dst)>;
+def : Pat<(AEONcall texternalsym:$dst), (JAL texternalsym:$dst)>;
+
+let isReturn = 1, isTerminator = 1, isBarrier = 1 in
+def RET : AEONInst<(outs), (ins), "b.jr\tr9", [(AEONret)]>;
+
+def TRAP : AEONInst<(outs), (ins), "b.trap\t0", [(trap)]>;
+
+let Defs = [R1], Uses = [R1] in {
+  def ADJCALLSTACKDOWN : Pseudo<(outs), (ins i32imm:$amt1, i32imm:$amt2),
+                                [(callseq_start timm:$amt1, timm:$amt2)]>;
+  def ADJCALLSTACKUP   : Pseudo<(outs), (ins i32imm:$amt1, i32imm:$amt2),
+                                [(callseq_end timm:$amt1, timm:$amt2)]>;
+}

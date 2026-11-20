@@ -644,6 +644,10 @@ std::string Triple::computeDataLayout(StringRef ABIName) const {
     return computeSPIRVDataLayout(*this);
   case Triple::lanai:
     return computeLanaiDataLayout();
+  case Triple::aeon:
+    // Little-endian data (vendor -EL), 32-bit pointers, 64-bit integers and
+    // doubles 8-byte aligned (measured with the vendor gcc), 8-byte stack.
+    return "e-m:e-p:32:32-i8:8-i16:16-i32:32-i64:64-f64:64-n32-S64";
   case Triple::wasm32:
   case Triple::wasm64:
     return computeWebAssemblyDataLayout(*this);

@@ -1,0 +1,64 @@
+#include "AEONTargetMachine.h"
+#include "AEON.h"
+#include "AEONMachineFunctionInfo.h"
+#include "TargetInfo/AEONTargetInfo.h"
+#include "llvm/CodeGen/Passes.h"
+#include "llvm/CodeGen/TargetLoweringObjectFileImpl.h"
+#include "llvm/CodeGen/TargetPassConfig.h"
+#include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/Compiler.h"
+#include "llvm/Target/TargetOptions.h"
+#include <optional>
+
+using namespace llvm;
+
+extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeAEONTarget() {
+  RegisterTargetMachine<AEONTargetMachine> X(getTheAEONTarget());
+  PassRegistry &PR = *PassRegistry::getPassRegistry();
+  initializeAEONAsmPrinterPass(PR);
+  initializeAEONDAGToDAGISelLegacyPass(PR);
+}
+
+AEONTargetMachine::AEONTargetMachine(const Target &T, const Triple &TT,
+                                     StringRef Cpu, StringRef FeatureString,
+                                     const TargetOptions &Options,
+                                     std::optional<Reloc::Model> RM,
+                                     std::optional<CodeModel::Model> CodeModel,
+                                     CodeGenOptLevel OptLevel, bool /*JIT*/)
+    : CodeGenTargetMachineImpl(
+          T, TT.computeDataLayout(), TT, Cpu, FeatureString, Options,
+          RM.value_or(Reloc::Static),
+          getEffectiveCodeModel(CodeModel, CodeModel::Small), OptLevel),
+      Subtarget(TT, Cpu, FeatureString, *this),
+      TLOF(std::make_unique<TargetLoweringObjectFileELF>()) {
+  initAsmInfo();
+}
+
+MachineFunctionInfo *AEONTargetMachine::createMachineFunctionInfo(
+    BumpPtrAllocator &Allocator, const Function &F,
+    const TargetSubtargetInfo *STI) const {
+  return AEONMachineFunctionInfo::create<AEONMachineFunctionInfo>(Allocator, F,
+                                                                  STI);
+}
+
+namespace {
+class AEONPassConfig : public TargetPassConfig {
+public:
+  AEONPassConfig(AEONTargetMachine &TM, PassManagerBase *PM)
+      : TargetPassConfig(TM, *PM) {}
+
+  void addIRPasses() override {
+    addPass(createAtomicExpandLegacyPass());
+    TargetPassConfig::addIRPasses();
+  }
+
+  bool addInstSelector() override {
+    addPass(createAEONISelDag(getTM<AEONTargetMachine>()));
+    return false;
+  }
+};
+} // namespace
+
+TargetPassConfig *AEONTargetMachine::createPassConfig(PassManagerBase &PM) {
+  return new AEONPassConfig(*this, &PM);
+}

@@ -2660,6 +2660,18 @@ def LanaiSystemLibrary
 }
 
 //===----------------------------------------------------------------------===//
+// AEON Runtime Libcalls
+//===----------------------------------------------------------------------===//
+
+def isAEON : RuntimeLibcallPredicate<"TT.getArch() == Triple::aeon">;
+
+// The vendor toolchain ships libgcc and newlib, which provide the default
+// names (__divdi3, __addsf3, memcpy, ...).
+def AEONSystemLibrary
+    : SystemRuntimeLibrary<isAEON, (add DefaultRuntimeLibcallImpls,
+                                       __stack_chk_fail, __stack_chk_guard)>;
+
+//===----------------------------------------------------------------------===//
 // Mips16 Runtime Libcalls
 //===----------------------------------------------------------------------===//
 

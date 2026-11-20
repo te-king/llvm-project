@@ -1,0 +1,132 @@
+#include "AEONFrameLowering.h"
+#include "AEONInstrInfo.h"
+#include "AEONSubtarget.h"
+#include "llvm/CodeGen/MachineFrameInfo.h"
+#include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
+#include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/Target/TargetOptions.h"
+
+using namespace llvm;
+
+// Frame layout (the stack grows down, r1 is the stack pointer):
+//
+//   entry r1 ->  +---------------------------+
+//                | callee-saved regs, locals |
+//                | outgoing call arguments   |
+//   r1 / r22 ->  +---------------------------+   = entry r1 - StackSize
+//
+// r22 is set to the post-prologue stack pointer only in functions that move
+// the stack pointer again later (dynamic allocas).
+
+bool AEONFrameLowering::hasFPImpl(const MachineFunction &MF) const {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  return MF.getTarget().Options.DisableFramePointerElim(MF) ||
+         MFI.hasVarSizedObjects() || MFI.isFrameAddressTaken();
+}
+
+bool AEONFrameLowering::hasReservedCallFrame(const MachineFunction &MF) const {
+  return !MF.getFrameInfo().hasVarSizedObjects();
+}
+
+// r1 += Amount. r23 is caller-saved and is neither an argument nor a result
+// register, so it is free both on entry and right before returning.
+void AEONFrameLowering::adjustStack(MachineBasicBlock &MBB,
+                                    MachineBasicBlock::iterator I,
+                                    const DebugLoc &DL, int64_t Amount,
+                                    MachineInstr::MIFlag Flag) const {
+  if (Amount == 0)
+    return;
+  const AEONInstrInfo &TII = *STI.getInstrInfo();
+  if (isInt<16>(Amount)) {
+    BuildMI(MBB, I, DL, TII.get(AEON::ADDI), AEON::R1)
+        .addReg(AEON::R1)
+        .addImm(Amount)
+        .setMIFlag(Flag);
+    return;
+  }
+  uint32_t Abs = Amount < 0 ? -Amount : Amount;
+  BuildMI(MBB, I, DL, TII.get(AEON::MOVHI), AEON::R23)
+      .addImm(Abs >> 16)
+      .setMIFlag(Flag);
+  BuildMI(MBB, I, DL, TII.get(AEON::ORI), AEON::R23)
+      .addReg(AEON::R23)
+      .addImm(Abs & 0xffff)
+      .setMIFlag(Flag);
+  BuildMI(MBB, I, DL, TII.get(Amount < 0 ? AEON::SUB : AEON::ADD), AEON::R1)
+      .addReg(AEON::R1)
+      .addReg(AEON::R23, RegState::Kill)
+      .setMIFlag(Flag);
+}
+
+void AEONFrameLowering::determineCalleeSaves(MachineFunction &MF,
+                                             BitVector &SavedRegs,
+                                             RegScavenger *RS) const {
+  TargetFrameLowering::determineCalleeSaves(MF, SavedRegs, RS);
+  if (hasFP(MF))
+    SavedRegs.set(AEON::R22);
+}
+
+void AEONFrameLowering::emitPrologue(MachineFunction &MF,
+                                     MachineBasicBlock &MBB) const {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  const AEONInstrInfo &TII = *STI.getInstrInfo();
+  MachineBasicBlock::iterator MBBI = MBB.begin();
+  DebugLoc DL;
+
+  // Allocate the whole frame first: the callee-saved stores that follow are
+  // addressed from the new stack pointer.
+  adjustStack(MBB, MBBI, DL, -(int64_t)MFI.getStackSize(),
+              MachineInstr::FrameSetup);
+
+  if (!hasFP(MF))
+    return;
+
+  // Skip the callee-saved stores (r22 is one of them), then r22 = r1.
+  const std::vector<CalleeSavedInfo> &CSI = MFI.getCalleeSavedInfo();
+  for (unsigned I = 0, E = CSI.size(); I != E && MBBI != MBB.end(); ++I)
+    ++MBBI;
+  BuildMI(MBB, MBBI, DL, TII.get(AEON::MOV), AEON::R22)
+      .addReg(AEON::R1)
+      .setMIFlag(MachineInstr::FrameSetup);
+}
+
+void AEONFrameLowering::emitEpilogue(MachineFunction &MF,
+                                     MachineBasicBlock &MBB) const {
+  const MachineFrameInfo &MFI = MF.getFrameInfo();
+  const AEONInstrInfo &TII = *STI.getInstrInfo();
+  MachineBasicBlock::iterator MBBI = MBB.getFirstTerminator();
+  DebugLoc DL = MBBI != MBB.end() ? MBBI->getDebugLoc() : DebugLoc();
+
+  if (hasFP(MF)) {
+    // r1 = r22 must happen before the callee-saved reloads, because one of
+    // them overwrites r22.
+    MachineBasicBlock::iterator RestoreI = MBBI;
+    const std::vector<CalleeSavedInfo> &CSI = MFI.getCalleeSavedInfo();
+    for (unsigned I = 0, E = CSI.size(); I != E && RestoreI != MBB.begin(); ++I)
+      --RestoreI;
+    BuildMI(MBB, RestoreI, DL, TII.get(AEON::MOV), AEON::R1)
+        .addReg(AEON::R22)
+        .setMIFlag(MachineInstr::FrameDestroy);
+  }
+
+  adjustStack(MBB, MBBI, DL, MFI.getStackSize(), MachineInstr::FrameDestroy);
+}
+
+MachineBasicBlock::iterator AEONFrameLowering::eliminateCallFramePseudoInstr(
+    MachineFunction &MF, MachineBasicBlock &MBB,
+    MachineBasicBlock::iterator I) const {
+  if (!hasReservedCallFrame(MF)) {
+    int64_t Amount = alignTo(I->getOperand(0).getImm(), getStackAlign());
+    if (I->getOpcode() == AEON::ADJCALLSTACKDOWN)
+      Amount = -Amount;
+    if (!isInt<16>(Amount))
+      report_fatal_error("AEON: call frame too large");
+    if (Amount)
+      BuildMI(MBB, I, I->getDebugLoc(),
+              STI.getInstrInfo()->get(AEON::ADDI), AEON::R1)
+          .addReg(AEON::R1)
+          .addImm(Amount);
+  }
+  return MBB.erase(I);
+}
