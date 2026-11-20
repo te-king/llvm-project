@@ -46,8 +46,11 @@ AEONTargetLowering::AEONTargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::SETCC, MVT::i32, Custom);
   setOperationAction(ISD::BRCOND, MVT::Other, Expand);
   setOperationAction(ISD::SELECT, MVT::i32, Expand);
+  // Jump tables hold absolute block addresses; the dispatch is a bounds
+  // check, table address (movhi/addi), scaled index, load and b.jr, which
+  // pays off against a compare-and-branch tree from about five cases.
   setOperationAction(ISD::BR_JT, MVT::Other, Expand);
-  setMinimumJumpTableEntries(UINT_MAX);
+  setMinimumJumpTableEntries(5);
 
   // Symbols are materialised as movhi/addi pairs.
   for (unsigned Opc : {ISD::GlobalAddress, ISD::ExternalSymbol,
