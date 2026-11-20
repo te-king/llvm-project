@@ -37,6 +37,12 @@ def AEONret      : SDNode<"AEONISD::RET_GLUE", SDTNone,
                           [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
 def AEONbrcc     : SDNode<"AEONISD::BR_CC", SDT_AEONBrCC, [SDNPHasChain]>;
 def AEONselectcc : SDNode<"AEONISD::SELECT_CC", SDT_AEONSelectCC>;
+def SDT_AEONMfspr : SDTypeProfile<1, 1, [SDTCisVT<0, i32>, SDTCisVT<1, i32>]>;
+def SDT_AEONMtspr : SDTypeProfile<0, 2, [SDTCisVT<0, i32>, SDTCisVT<1, i32>]>;
+def AEONmfspr    : SDNode<"AEONISD::MFSPR", SDT_AEONMfspr,
+                          [SDNPHasChain, SDNPSideEffect]>;
+def AEONmtspr    : SDNode<"AEONISD::MTSPR", SDT_AEONMtspr,
+                          [SDNPHasChain, SDNPSideEffect]>;
 def AEONhi       : SDNode<"AEONISD::HI", SDTIntUnaryOp>;
 def AEONlo       : SDNode<"AEONISD::LO", SDTIntUnaryOp>;
 
@@ -247,6 +253,20 @@ let isCall = 1, Defs = [R9] in {
 }
 def : Pat<(AEONcall tglobaladdr:$dst), (JAL tglobaladdr:$dst)>;
 def : Pat<(AEONcall texternalsym:$dst), (JAL texternalsym:$dst)>;
+
+//===----------------------------------------------------------------------===//
+// Special-purpose registers. Used to mask interrupts around atomic
+// read-modify-write sequences (SPR 17 is the supervision register).
+//===----------------------------------------------------------------------===//
+
+let hasSideEffects = 1 in {
+  def MFSPR : AEONInst<(outs GPR:$rd), (ins i32imm:$spr),
+                       "b.mfspr\t$rd,r0,$spr",
+                       [(set GPR:$rd, (AEONmfspr timm:$spr))]>;
+  def MTSPR : AEONInst<(outs), (ins GPR:$rs, i32imm:$spr),
+                       "b.mtspr\tr0,$rs,$spr",
+                       [(AEONmtspr GPR:$rs, timm:$spr)]>;
+}
 
 let isReturn = 1, isTerminator = 1, isBarrier = 1 in
 def RET : AEONInst<(outs), (ins), "b.jr\tr9", [(AEONret)]>;

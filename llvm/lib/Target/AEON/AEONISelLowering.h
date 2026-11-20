@@ -24,6 +24,9 @@ private:
   SDValue lowerSETCC(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerSymbol(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerVASTART(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerAtomicLoad(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerAtomicStore(SDValue Op, SelectionDAG &DAG) const;
+  SDValue lowerAtomicRMW(SDValue Op, SelectionDAG &DAG) const;
 
   SDValue LowerCall(TargetLowering::CallLoweringInfo &CLI,
                     SmallVectorImpl<SDValue> &InVals) const override;
