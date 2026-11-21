@@ -48,6 +48,12 @@ void AEONMCAsmInfo::printSpecifierExpr(raw_ostream &OS,
   case AEON::S_LO:
     OS << "_lo";
     break;
+  case AEON::S_GOT:
+    OS << "gotoff";
+    break;
+  case AEON::S_PLT:
+    OS << "plt";
+    break;
   }
   OS << '(';
   printExpr(OS, *Expr.getSubExpr());

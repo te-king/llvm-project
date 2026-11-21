@@ -21,11 +21,18 @@ public:
   AEONDAGToDAGISel() = delete;
   explicit AEONDAGToDAGISel(AEONTargetMachine &TM) : SelectionDAGISel(TM) {}
 
+  bool runOnMachineFunction(MachineFunction &MF) override {
+    Subtarget = &MF.getSubtarget<AEONSubtarget>();
+    return SelectionDAGISel::runOnMachineFunction(MF);
+  }
+
   bool SelectInlineAsmMemoryOperand(const SDValue &Op,
                                     InlineAsm::ConstraintCode ConstraintID,
                                     std::vector<SDValue> &OutOps) override;
 
 private:
+  const AEONSubtarget *Subtarget = nullptr;
+
 #include "AEONGenDAGISel.inc"
 
   void Select(SDNode *N) override;

@@ -20,12 +20,15 @@ namespace AEON {
 using Specifier = uint8_t;
 // S_HI/S_LO print as _hi()/_lo(): the pair for "movhi + addi/load/store",
 // where the low half is sign-extended and the high half compensates.
-enum { S_None, S_HI, S_LO };
+// S_GOT/S_PLT are the position-independent forms: gotoff(sym) is the
+// offset of the symbol's slot from the table pointer in r2, plt(sym) a call
+// through the linker's stub.
+enum { S_None, S_HI, S_LO, S_GOT, S_PLT };
 } // namespace AEON
 
 namespace AEONII {
 // Target operand flags.
-enum { MO_NO_FLAG, MO_HI, MO_LO };
+enum { MO_NO_FLAG, MO_HI, MO_LO, MO_GOT, MO_PLT };
 } // namespace AEONII
 
 namespace AEONCC {

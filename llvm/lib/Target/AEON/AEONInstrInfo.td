@@ -55,10 +55,19 @@ def AEONadd64    : SDNode<"AEONISD::ADD64", SDT_AEONAddSub64>;
 def AEONsub64    : SDNode<"AEONISD::SUB64", SDT_AEONAddSub64>;
 def AEONhi       : SDNode<"AEONISD::HI", SDTIntUnaryOp>;
 def AEONlo       : SDNode<"AEONISD::LO", SDTIntUnaryOp>;
+// The address of a symbol, read from its global offset table slot.
+def AEONgot      : SDNode<"AEONISD::GOT", SDTIntUnaryOp>;
 
 //===----------------------------------------------------------------------===//
 // Operands and predicates
 //===----------------------------------------------------------------------===//
+
+def HasROR   : Predicate<"Subtarget->hasROR()">;
+def HasCLZ   : Predicate<"Subtarget->hasCLZ()">;
+def HasMul64 : Predicate<"Subtarget->hasMul64()">;
+def HasMulI  : Predicate<"Subtarget->hasMulI()">;
+def HasXorI  : Predicate<"Subtarget->hasXorI()">;
+def HasLHS   : Predicate<"Subtarget->hasLHS()">;
 
 def simm16 : Operand<i32>, ImmLeaf<i32, [{ return isInt<16>(Imm); }]>;
 def uimm16 : Operand<i32>, ImmLeaf<i32, [{ return isUInt<16>(Imm); }]>;
@@ -172,7 +181,10 @@ let isReMaterializable = 1 in {
   def ORI  : ALU_ri<"b.ori", or, uimm16>;
 }
 def ANDI : ALU_ri<"b.andi", and, uimm16>;
+// Without these two the constant goes into a register first.
+let Predicates = [HasXorI] in
 def XORI : ALU_ri<"b.xori", xor, simm16>;
+let Predicates = [HasMulI] in
 def MULI : ALU_ri<"b.muli", mul, simm16>;
 def SLLI : ALU_ri<"b.slli", shl, uimm5>;
 def SRLI : ALU_ri<"b.srli", srl, uimm5>;
@@ -190,11 +202,14 @@ let AddedComplexity = 2 in {
 }
 
 // Rotate right. Rotate left is turned into this by the legalizer.
-def ROR  : ALU_rr<"b.ror", rotr>;
-def RORI : ALU_ri<"b.rori", rotr, uimm5>;
+let Predicates = [HasROR] in {
+  def ROR  : ALU_rr<"b.ror", rotr>;
+  def RORI : ALU_ri<"b.rori", rotr, uimm5>;
+}
 
 // b.clz of zero gives -1 and b.ff1 (1-based index of the lowest set bit)
 // gives 0, so only the zero-undefined forms map onto them directly.
+let Predicates = [HasCLZ] in
 def CLZ : AEONInst<(outs GPR:$rd), (ins GPR:$ra), "b.clz\t$rd,$ra",
                    [(set GPR:$rd, (ctlz_zero_poison GPR:$ra))]>;
 def FF1 : AEONInst<(outs GPR:$rd), (ins GPR:$ra), "b.ff1\t$rd,$ra", []>;
@@ -214,6 +229,19 @@ class AddSub64<string lo, string hi, SDNode op>
 }
 def ADD64 : AddSub64<"b.add", "b.addc", AEONadd64>;
 def SUB64 : AddSub64<"b.sub", "b.subb", AEONsub64>;
+
+// Widening multiply: b.mul/b.mulu leave the high half of the product in
+// SPR 0x2808, and every later multiply overwrites it, so the read is kept
+// with the multiply as one unit.
+class Mul64<string mnemonic, SDNode op>
+    : AEONInst<(outs GPR:$lo, GPR:$hi), (ins GPR:$a, GPR:$b),
+               !strconcat(mnemonic, "\t$lo,$a,$b\n\tb.mfspri\t$hi,0x2808"),
+               [(set GPR:$lo, GPR:$hi, (op GPR:$a, GPR:$b))]> {
+  let Size = 7;
+  let Predicates = [HasMul64];
+}
+def UMUL64 : Mul64<"b.mulu", umullohi>;
+def SMUL64 : Mul64<"b.mul", smullohi>;
 
 let isMoveReg = 1 in
 def MOV : AEONInst<(outs GPR:$rd), (ins GPR:$ra), "b.mov\t$rd,$ra", []>;
@@ -252,12 +280,27 @@ defm : SymbolAddr<tblockaddress>;
 defm : SymbolAddr<tjumptable>;
 defm : SymbolAddr<tconstpool>;
 
+// Position-independent code: b.lwz rd,gotoff(sym)(r2). r2 is set by the
+// prologue and never changes inside a function.
+let Uses = [R2], isReMaterializable = 1 in
+def LWZGOT : AEONInst<(outs GPR:$rd), (ins i32imm:$sym),
+                      "b.lwz\t$rd,$sym(r2)", []>;
+multiclass GotAddr<SDNode kind> {
+  def : Pat<(AEONgot kind:$sym), (LWZGOT kind:$sym)>;
+}
+defm : GotAddr<tglobaladdr>;
+defm : GotAddr<texternalsym>;
+defm : GotAddr<tblockaddress>;
+defm : GotAddr<tjumptable>;
+defm : GotAddr<tconstpool>;
+
 //===----------------------------------------------------------------------===//
 // Memory
 //===----------------------------------------------------------------------===//
 
 def LWZ : Load<"b.lwz", load, addr32>;
 def LHZ : Load<"b.lhz", zextloadi16, addr16>;
+let Predicates = [HasLHS] in
 def LHS : Load<"b.lhs", sextloadi16, addr16>;
 def LBZ : Load<"b.lbz", zextloadi8, addr8>;
 def LBS : Load<"b.lbs", sextloadi8, addr8>;

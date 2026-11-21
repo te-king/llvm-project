@@ -1,5 +1,6 @@
 #include "AEONFrameLowering.h"
 #include "AEONInstrInfo.h"
+#include "AEONMachineFunctionInfo.h"
 #include "AEONSubtarget.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
@@ -118,6 +119,11 @@ void AEONFrameLowering::determineCalleeSaves(MachineFunction &MF,
   TargetFrameLowering::determineCalleeSaves(MF, SavedRegs, RS);
   if (hasFP(MF))
     SavedRegs.set(AEON::R22);
+  // The prologue sets r2 by calling __set_gp, which also changes r9.
+  if (MF.getInfo<AEONMachineFunctionInfo>()->usesGlobalPointer()) {
+    SavedRegs.set(AEON::R2);
+    SavedRegs.set(AEON::R9);
+  }
 }
 
 // In a frame that may exceed the reach of a 16-bit displacement, building an
@@ -191,6 +197,12 @@ void AEONFrameLowering::emitPrologue(MachineFunction &MF,
       BuildCFI(MCCFIInstruction::createOffset(
           nullptr, MRI->getDwarfRegNum(CS.getReg(), true),
           MFI.getObjectOffset(CS.getFrameIdx())));
+
+  // r2 = global offset table pointer, now that r2 and r9 are saved.
+  if (MF.getInfo<AEONMachineFunctionInfo>()->usesGlobalPointer())
+    BuildMI(MBB, MBBI, DL, TII.get(AEON::JAL))
+        .addExternalSymbol("__set_gp")
+        .setMIFlag(MachineInstr::FrameSetup);
 
   if (!hasFP(MF))
     return;

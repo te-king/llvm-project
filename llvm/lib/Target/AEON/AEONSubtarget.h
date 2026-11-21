@@ -20,6 +20,13 @@ public:
 
   void ParseSubtargetFeatures(StringRef CPU, StringRef TuneCPU, StringRef FS);
 
+  bool hasROR() const { return HasROR; }
+  bool hasCLZ() const { return HasCLZ; }
+  bool hasMul64() const { return HasMul64; }
+  bool hasMulI() const { return HasMulI; }
+  bool hasXorI() const { return HasXorI; }
+  bool hasLHS() const { return HasLHS; }
+
   const AEONInstrInfo *getInstrInfo() const override { return &InstrInfo; }
   const TargetFrameLowering *getFrameLowering() const override {
     return &FrameLowering;
@@ -35,6 +42,15 @@ public:
   }
 
 private:
+  // Parses the feature string; the lowering below reads the result.
+  AEONSubtarget &initializeSubtargetDependencies(StringRef Cpu, StringRef FS);
+
+  bool HasROR = false;
+  bool HasCLZ = false;
+  bool HasMul64 = false;
+  bool HasMulI = false;
+  bool HasXorI = false;
+  bool HasLHS = false;
   AEONInstrInfo InstrInfo;
   AEONFrameLowering FrameLowering;
   AEONTargetLowering TLInfo;

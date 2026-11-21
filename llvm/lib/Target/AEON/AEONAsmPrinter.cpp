@@ -1,4 +1,5 @@
 #include "AEON.h"
+#include "AEONMachineFunctionInfo.h"
 #include "AEONTargetMachine.h"
 #include "MCTargetDesc/AEONInstPrinter.h"
 #include "MCTargetDesc/AEONMCAsmInfo.h"
@@ -33,6 +34,8 @@ public:
   StringRef getPassName() const override { return "AEON Assembly Printer"; }
 
   void emitInstruction(const MachineInstr *MI) override;
+  bool runOnMachineFunction(MachineFunction &MF) override;
+  void emitEndOfAsmFile(Module &M) override;
 
   bool PrintAsmOperand(const MachineInstr *MI, unsigned OpNo,
                        const char *ExtraCode, raw_ostream &OS) override;
@@ -40,6 +43,7 @@ public:
                              const char *ExtraCode, raw_ostream &OS) override;
 
 private:
+  bool NeedSetGP = false;
   bool lowerOperand(const MachineOperand &MO, MCOperand &MCOp) const;
   MCOperand lowerSymbolOperand(const MachineOperand &MO, MCSymbol *Sym) const;
 };
@@ -61,6 +65,12 @@ MCOperand AEONAsmPrinter::lowerSymbolOperand(const MachineOperand &MO,
     break;
   case AEONII::MO_LO:
     Expr = MCSpecifierExpr::create(Expr, AEON::S_LO, OutContext);
+    break;
+  case AEONII::MO_GOT:
+    Expr = MCSpecifierExpr::create(Expr, AEON::S_GOT, OutContext);
+    break;
+  case AEONII::MO_PLT:
+    Expr = MCSpecifierExpr::create(Expr, AEON::S_PLT, OutContext);
     break;
   default:
     llvm_unreachable("unknown target flag on symbol operand");
@@ -103,6 +113,37 @@ bool AEONAsmPrinter::lowerOperand(const MachineOperand &MO,
     MO.print(errs());
     llvm_unreachable("unknown operand type");
   }
+}
+
+bool AEONAsmPrinter::runOnMachineFunction(MachineFunction &MF) {
+  NeedSetGP |= MF.getInfo<AEONMachineFunctionInfo>()->usesGlobalPointer();
+  return AsmPrinter::runOnMachineFunction(MF);
+}
+
+// The helper every position-independent function calls on entry: r2 = the
+// table pointer, found from the helper's own address. It is the vendor
+// compiler's, word for word, and like there one copy survives per program.
+// It changes r9, which its callers have saved, and nothing else.
+void AEONAsmPrinter::emitEndOfAsmFile(Module &M) {
+  if (!NeedSetGP)
+    return;
+  OutStreamer->emitRawText(
+      "\t.section\t.text.__set_gp,\"axG\",@progbits,__set_gp,comdat\n"
+      "\t.global\t__set_gp\n"
+      "\t.hidden\t__set_gp\n"
+      "\t.type\t__set_gp, @function\n"
+      "__set_gp:\n"
+      "\tb.addi\tr1,r1,-4\n"
+      "\tb.sw\t0(r1),r9\n"
+      "\tb.jal\t1f\n"
+      "1:\n"
+      "\tb.addi\tr9,r9,gp_minus_lo(1b)\n"
+      "\tb.movhi\tr2,gp_minus_hi(1b)\n"
+      "\tb.add\tr2,r2,r9\n"
+      "\tb.lwz\tr9,0(r1)\n"
+      "\tb.addi\tr1,r1,4\n"
+      "\tb.jr\tr9\n"
+      "\t.size\t__set_gp, .-__set_gp\n");
 }
 
 void AEONAsmPrinter::emitInstruction(const MachineInstr *MI) {

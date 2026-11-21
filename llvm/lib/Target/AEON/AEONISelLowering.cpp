@@ -74,8 +74,24 @@ AEONTargetLowering::AEONTargetLowering(const TargetMachine &TM,
 
   // b.clz and b.ff1 implement the forms whose result for zero is undefined;
   // the fully defined forms add a check for zero around them.
-  setOperationAction(ISD::CTLZ_ZERO_POISON, MVT::i32, Legal);
+  setOperationAction(ISD::CTLZ_ZERO_POISON, MVT::i32,
+                     STI.hasCLZ() ? Legal : Expand);
   setOperationAction(ISD::CTTZ_ZERO_POISON, MVT::i32, Legal);
+
+  // Without b.ror both rotates become two shifts and an or.
+  if (!STI.hasROR())
+    setOperationAction(ISD::ROTR, MVT::i32, Expand);
+
+  // With the widening multiply, the high-half and 64-bit multiplies are
+  // built from it; without, they call __muldi3.
+  if (STI.hasMul64()) {
+    setOperationAction(ISD::UMUL_LOHI, MVT::i32, Legal);
+    setOperationAction(ISD::SMUL_LOHI, MVT::i32, Legal);
+  }
+
+  // Without b.lhs a sign-extending 16-bit load is b.lhz then b.exths.
+  if (!STI.hasLHS())
+    setLoadExtAction(ISD::SEXTLOAD, MVT::i32, MVT::i16, Expand);
 
   // 64-bit shifts by a variable amount: inline, with conditional moves
   // picking between the "less than 32" and "32 or more" results.
@@ -366,8 +382,38 @@ static SDValue getTargetSymbol(SDValue Op, SelectionDAG &DAG, unsigned Flag) {
 }
 
 // b.movhi rd,_hi(sym) ; b.addi rd,rd,_lo(sym)
+// or, position-independent, b.lwz rd,gotoff(sym)(r2) with any constant
+// offset added afterwards. Like the vendor compiler this goes through the
+// table for every symbol, local ones included.
 SDValue AEONTargetLowering::lowerSymbol(SDValue Op, SelectionDAG &DAG) const {
   SDLoc DL(Op);
+  if (isPositionIndependent()) {
+    DAG.getMachineFunction()
+        .getInfo<AEONMachineFunctionInfo>()
+        ->setUsesGlobalPointer();
+    int64_t Offset = 0;
+    SDValue Sym;
+    if (auto *N = dyn_cast<GlobalAddressSDNode>(Op)) {
+      Offset = N->getOffset();
+      Sym = DAG.getTargetGlobalAddress(N->getGlobal(), DL, MVT::i32, 0,
+                                       AEONII::MO_GOT);
+    } else if (auto *N = dyn_cast<BlockAddressSDNode>(Op)) {
+      Offset = N->getOffset();
+      Sym = DAG.getTargetBlockAddress(N->getBlockAddress(), MVT::i32, 0,
+                                      AEONII::MO_GOT);
+    } else if (auto *N = dyn_cast<ConstantPoolSDNode>(Op)) {
+      Offset = N->getOffset();
+      Sym = DAG.getTargetConstantPool(N->getConstVal(), MVT::i32,
+                                      N->getAlign(), 0, AEONII::MO_GOT);
+    } else {
+      Sym = getTargetSymbol(Op, DAG, AEONII::MO_GOT);
+    }
+    SDValue Addr = DAG.getNode(AEONISD::GOT, DL, MVT::i32, Sym);
+    if (Offset)
+      Addr = DAG.getNode(ISD::ADD, DL, MVT::i32, Addr,
+                         DAG.getConstant(Offset, DL, MVT::i32));
+    return Addr;
+  }
   SDValue Hi = DAG.getNode(AEONISD::HI, DL, MVT::i32,
                            getTargetSymbol(Op, DAG, AEONII::MO_HI));
   SDValue Lo = DAG.getNode(AEONISD::LO, DL, MVT::i32,
@@ -742,6 +788,21 @@ SDValue AEONTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
                     none_of(Outs, [](const ISD::OutputArg &O) {
                       return O.Flags.isByVal();
                     });
+  // Position-independent: a callee that may live in another module is
+  // reached through a linker stub, which expects this module's table pointer
+  // in r2. The epilogue has put the caller's r2 back by the time a tail call
+  // jumps, so such calls stay ordinary calls.
+  bool ViaPLT = false;
+  if (isPositionIndependent()) {
+    if (auto *G = dyn_cast<GlobalAddressSDNode>(Callee))
+      ViaPLT = !G->getGlobal()->isDSOLocal();
+    else
+      ViaPLT = isa<ExternalSymbolSDNode>(Callee);
+  }
+  if (ViaPLT) {
+    IsTailCall = false;
+    MF.getInfo<AEONMachineFunctionInfo>()->setUsesGlobalPointer();
+  }
   if (!IsTailCall && CLI.CB && CLI.CB->isMustTailCall())
     report_fatal_error("AEON: cannot honour musttail for this call");
   CLI.IsTailCall = IsTailCall;
@@ -828,9 +889,11 @@ SDValue AEONTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
 
   if (auto *G = dyn_cast<GlobalAddressSDNode>(Callee))
     Callee = DAG.getTargetGlobalAddress(G->getGlobal(), DL, MVT::i32,
-                                        G->getOffset());
+                                        G->getOffset(),
+                                        ViaPLT ? AEONII::MO_PLT : 0);
   else if (auto *E = dyn_cast<ExternalSymbolSDNode>(Callee))
-    Callee = DAG.getTargetExternalSymbol(E->getSymbol(), MVT::i32);
+    Callee = DAG.getTargetExternalSymbol(E->getSymbol(), MVT::i32,
+                                         ViaPLT ? AEONII::MO_PLT : 0);
 
   SmallVector<SDValue, 8> Ops;
   Ops.push_back(Chain);

@@ -19,6 +19,19 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeAEONTarget() {
   initializeAEONDAGToDAGISelLegacyPass(PR);
 }
 
+namespace {
+// The vendor assembler cannot take the difference of labels in two sections,
+// so a table of "block - table" entries has to sit in the function's own
+// section, where the vendor compiler puts it too.
+class AEONTargetObjectFile : public TargetLoweringObjectFileELF {
+  bool shouldPutJumpTableInFunctionSection(bool UsesLabelDifference,
+                                           const Function &F) const override {
+    return TargetLoweringObjectFile::shouldPutJumpTableInFunctionSection(
+        UsesLabelDifference, F);
+  }
+};
+} // namespace
+
 AEONTargetMachine::AEONTargetMachine(const Target &T, const Triple &TT,
                                      StringRef Cpu, StringRef FeatureString,
                                      const TargetOptions &Options,
@@ -30,7 +43,7 @@ AEONTargetMachine::AEONTargetMachine(const Target &T, const Triple &TT,
           RM.value_or(Reloc::Static),
           getEffectiveCodeModel(CodeModel, CodeModel::Small), OptLevel),
       Subtarget(TT, Cpu, FeatureString, *this),
-      TLOF(std::make_unique<TargetLoweringObjectFileELF>()) {
+      TLOF(std::make_unique<AEONTargetObjectFile>()) {
   initAsmInfo();
 }
 

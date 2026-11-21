@@ -12,10 +12,15 @@ static StringRef cpuOrGeneric(StringRef Cpu) {
   return Cpu.empty() ? StringRef("generic") : Cpu;
 }
 
+AEONSubtarget &
+AEONSubtarget::initializeSubtargetDependencies(StringRef Cpu, StringRef FS) {
+  ParseSubtargetFeatures(cpuOrGeneric(Cpu), cpuOrGeneric(Cpu), FS);
+  return *this;
+}
+
 AEONSubtarget::AEONSubtarget(const Triple &TargetTriple, StringRef Cpu,
                              StringRef FeatureString, const TargetMachine &TM)
     : AEONGenSubtargetInfo(TargetTriple, cpuOrGeneric(Cpu),
                            /*TuneCPU*/ cpuOrGeneric(Cpu), FeatureString),
-      InstrInfo(*this), FrameLowering(*this), TLInfo(TM, *this) {
-  ParseSubtargetFeatures(cpuOrGeneric(Cpu), cpuOrGeneric(Cpu), FeatureString);
-}
+      InstrInfo(initializeSubtargetDependencies(Cpu, FeatureString)),
+      FrameLowering(*this), TLInfo(TM, *this) {}

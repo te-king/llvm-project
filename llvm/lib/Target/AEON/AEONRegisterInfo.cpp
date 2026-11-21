@@ -36,7 +36,7 @@ BitVector AEONRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   BitVector Reserved(getNumRegs());
   Reserved.set(AEON::R0); // hardwired zero
   Reserved.set(AEON::R1); // stack pointer
-  Reserved.set(AEON::R2); // unused by the vendor ABI; kept out of the way
+  Reserved.set(AEON::R2); // global offset table pointer in PIC, else unused
   if (MF.getSubtarget().getFrameLowering()->hasFP(MF))
     Reserved.set(AEON::R22);
   return Reserved;
