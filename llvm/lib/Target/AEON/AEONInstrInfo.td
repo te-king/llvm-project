@@ -417,3 +417,72 @@ let Defs = [R1], Uses = [R1] in {
   def ADJCALLSTACKUP   : Pseudo<(outs), (ins i32imm:$amt1, i32imm:$amt2),
                                 [(callseq_end timm:$amt1, timm:$amt2)]>;
 }
+
+//===----------------------------------------------------------------------===//
+// Encodings
+//
+// Everything above is what code generation works with: one instruction per
+// mnemonic, of whatever length. The definitions below are the machine code:
+// one per encoding. AEONForms (MCTargetDesc) picks the encoding for a
+// mnemonic and its operands the way the vendor assembler does.
+//===----------------------------------------------------------------------===//
+
+// A mnemonic, without its "b.".
+class AEONMnemonic<string name> {
+  string Name = "M_" # name;
+}
+def AEONMnemonics : GenericEnum {
+  let FilterClass = "AEONMnemonic";
+  let NameField = "Name";
+}
+
+// The Order-th encoding the vendor assembler tries for a mnemonic.
+class AEONForm<AEONMnemonic mnemonic, int order, Instruction encoding> {
+  AEONMnemonic Mnemonic = mnemonic;
+  bits<8> Order = order;
+  Instruction Encoding = encoding;
+}
+def AEONFormTable : GenericTable {
+  let FilterClass = "AEONForm";
+  let CppTypeName = "AEONFormEntry";
+  let Fields = ["Mnemonic", "Order", "Encoding"];
+  string TypeOf_Mnemonic = "AEONMnemonics";
+  let PrimaryKey = ["Mnemonic", "Order"];
+  let PrimaryKeyName = "lookupAEONForm";
+}
+
+// A constant operand and a branch distance. The shape (see AEONBaseInfo.h)
+// says which values the encoding has room for.
+class EncImm<string shape> : Operand<i32> {
+  let OperandNamespace = "AEONOp";
+  let OperandType = "OPERAND_" # shape;
+}
+class EncRel<string shape> : Operand<OtherVT> {
+  let OperandNamespace = "AEONOp";
+  let OperandType = "OPERAND_" # shape;
+}
+
+class Enc<int bytes, dag outs, dag ins, string asmstr> : Instruction {
+  let Namespace = "AEON";
+  let OutOperandList = outs;
+  let InOperandList = ins;
+  let AsmString = asmstr;
+  let Pattern = [];
+  let Size = bytes;
+  // What these do is not described: code generation never sees them.
+  let hasSideEffects = 1;
+}
+class Enc16<dag outs, dag ins, string asmstr> : Enc<2, outs, ins, asmstr> {
+  field bits<16> Inst;
+  field bits<16> SoftFail = 0;
+}
+class Enc24<dag outs, dag ins, string asmstr> : Enc<3, outs, ins, asmstr> {
+  field bits<24> Inst;
+  field bits<24> SoftFail = 0;
+}
+class Enc32<dag outs, dag ins, string asmstr> : Enc<4, outs, ins, asmstr> {
+  field bits<32> Inst;
+  field bits<32> SoftFail = 0;
+}
+
+include "AEONInstrEncodings.td"

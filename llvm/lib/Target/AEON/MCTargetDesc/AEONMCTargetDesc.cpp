@@ -1,4 +1,5 @@
 #include "AEONMCTargetDesc.h"
+#include "AEONForms.h"
 #include "AEONInstPrinter.h"
 #include "AEONMCAsmInfo.h"
 #include "TargetInfo/AEONTargetInfo.h"

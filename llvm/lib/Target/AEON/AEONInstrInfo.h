@@ -19,6 +19,12 @@ public:
 
   const AEONRegisterInfo &getRegisterInfo() const { return RegisterInfo; }
 
+  /// The length of an instruction in bytes: what the encoding it will get
+  /// takes, or the most it can take while that depends on something not
+  /// settled yet (a branch distance, an address, a register or stack slot
+  /// not yet assigned).
+  unsigned getInstSizeInBytes(const MachineInstr &MI) const override;
+
   Register isLoadFromStackSlot(const MachineInstr &MI,
                                int &FrameIndex) const override;
   Register isStoreToStackSlot(const MachineInstr &MI,

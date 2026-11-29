@@ -7,12 +7,15 @@
 //===----------------------------------------------------------------------===//
 
 include "llvm/Target/Target.td"
+include "llvm/TableGen/SearchableTable.td"
 
 include "AEONRegisterInfo.td"
 include "AEONCallingConv.td"
 // Instructions the vendor compiler can switch off one by one, or that the
-// AG493 monitor firmware (MST9U4) never uses. The vendor simulator has them
-// all; whether that chip does is unknown, so its CPU below has none of them.
+// AG493 monitor firmware (MST9U4 scaler, MSB3300 input bridge) never uses.
+// The vendor simulator has them all. Each was since run on that monitor's
+// chip and found to give the simulator's results, so its CPU below has them
+// all too; a feature can still be taken away with -mattr=-name.
 def FeatureROR : SubtargetFeature<"ror", "HasROR", "true",
                                   "Rotate right (b.ror, b.rori)">;
 def FeatureCLZ : SubtargetFeature<"clz", "HasCLZ", "true",
@@ -44,8 +47,9 @@ defvar R2Features = [FeatureROR, FeatureCLZ, FeatureMulI, FeatureXorI,
                      FeatureLHS];
 def : ProcessorModel<"generic", NoSchedModel, R2Features>;
 def : ProcessorModel<"r2", NoSchedModel, R2Features>;
-// Only instructions found in the AG493 firmware's own code.
-def : ProcessorModel<"mst9u4", NoSchedModel, []>;
+// The AG493 monitor's chip: the instructions found in its firmware's own
+// code, and the six above, measured on the chip itself.
+def : ProcessorModel<"mst9u4", NoSchedModel, !listconcat(R2Features, [FeatureMul64])>;
 
 def AEONInstPrinter : AsmWriter {
   string AsmWriterClassName = "InstPrinter";

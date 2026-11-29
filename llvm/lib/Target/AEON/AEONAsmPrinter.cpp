@@ -14,12 +14,19 @@
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/TargetRegistry.h"
+#include "llvm/Support/CommandLine.h"
 #include "llvm/Support/Compiler.h"
 #include "llvm/Support/raw_ostream.h"
 
 #define DEBUG_TYPE "asm-printer"
 
 using namespace llvm;
+
+// For checking getInstSizeInBytes against what the vendor assembler makes of
+// the same text (aeon-tests/mc/sizes.py in the monitor-fixer repository).
+static cl::opt<bool> SizeComments(
+    "aeon-size-comments", cl::Hidden,
+    cl::desc("Print each instruction's computed length as a comment"));
 
 namespace {
 
@@ -189,6 +196,10 @@ void AEONAsmPrinter::emitInstruction(const MachineInstr *MI) {
     MCOperand MCOp;
     if (lowerOperand(MO, MCOp))
       OutMI.addOperand(MCOp);
+  }
+  if (SizeComments) {
+    const TargetInstrInfo &TII = *MF->getSubtarget().getInstrInfo();
+    OutStreamer->AddComment("size " + Twine(TII.getInstSizeInBytes(*MI)));
   }
   EmitToStreamer(*OutStreamer, OutMI);
 }

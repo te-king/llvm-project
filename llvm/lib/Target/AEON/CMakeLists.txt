@@ -8,6 +8,7 @@ tablegen(LLVM AEONGenDAGISel.inc -gen-dag-isel)
 tablegen(LLVM AEONGenInstrInfo.inc -gen-instr-info)
 tablegen(LLVM AEONGenRegisterInfo.inc -gen-register-info)
 tablegen(LLVM AEONGenSDNodeInfo.inc -gen-sd-node-info)
+tablegen(LLVM AEONGenSearchableTables.inc -gen-searchable-tables)
 tablegen(LLVM AEONGenSubtargetInfo.inc -gen-subtarget)
 
 add_public_tablegen_target(AEONCommonTableGen)

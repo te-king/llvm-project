@@ -1,9 +1,11 @@
 #include "AEONInstrInfo.h"
 #include "AEONSubtarget.h"
+#include "MCTargetDesc/AEONForms.h"
 #include "MCTargetDesc/AEONMCAsmInfo.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
+#include "llvm/MC/MCAsmInfo.h"
 
 using namespace llvm;
 
@@ -254,4 +256,242 @@ bool AEONInstrInfo::reverseBranchCondition(
   if (Swap)
     std::swap(Cond[1], Cond[2]);
   return false;
+}
+
+//===----------------------------------------------------------------------===//
+// Instruction lengths
+//
+// A code generation instruction stands for one mnemonic, or for two that
+// have to stay together, and each gets the encoding the vendor assembler
+// would give it (AEONForms).
+//===----------------------------------------------------------------------===//
+
+using AEONForms::FormOperand;
+using Mnemonic = AEONForms::AEONMnemonics;
+
+namespace {
+/// One mnemonic with its operands, in the order of its encodings' lists.
+struct Part {
+  Mnemonic M;
+  SmallVector<FormOperand, 4> Operands;
+};
+} // namespace
+
+static FormOperand value(const MachineOperand &MO) {
+  if (MO.isReg())
+    return MO.getReg().isPhysical() ? FormOperand::reg(MO.getReg().id())
+                                    : FormOperand::anyReg();
+  if (MO.isImm())
+    return FormOperand::imm(MO.getImm());
+  // A symbol, a block, or a stack slot whose offset is not known yet.
+  return FormOperand::symbol();
+}
+
+/// The compare that sets the flag for "a <cc> b", with b a register or a
+/// constant. There is no "greater or equal" between registers: it is "less
+/// or equal" with the operands the other way round.
+static Part compare(const MachineOperand &CC, const MachineOperand &A,
+                    const MachineOperand &B) {
+  if (B.isReg()) {
+    switch (CC.getImm()) {
+    case AEONCC::EQ:
+      return {AEONForms::M_sfeq, {value(A), value(B)}};
+    case AEONCC::NE:
+      return {AEONForms::M_sfne, {value(A), value(B)}};
+    case AEONCC::GTS:
+      return {AEONForms::M_sfgts, {value(A), value(B)}};
+    case AEONCC::GTU:
+      return {AEONForms::M_sfgtu, {value(A), value(B)}};
+    case AEONCC::LES:
+      return {AEONForms::M_sfles, {value(A), value(B)}};
+    case AEONCC::LEU:
+      return {AEONForms::M_sfleu, {value(A), value(B)}};
+    case AEONCC::GES:
+      return {AEONForms::M_sfles, {value(B), value(A)}};
+    case AEONCC::GEU:
+      return {AEONForms::M_sfleu, {value(B), value(A)}};
+    }
+    llvm_unreachable("bad AEON condition code");
+  }
+  switch (CC.getImm()) {
+  case AEONCC::EQ:
+    return {AEONForms::M_sfeqi, {value(A), value(B)}};
+  case AEONCC::NE:
+    return {AEONForms::M_sfnei, {value(A), value(B)}};
+  case AEONCC::GTS:
+    return {AEONForms::M_sfgtsi, {value(A), value(B)}};
+  case AEONCC::GTU:
+    return {AEONForms::M_sfgtui, {value(A), value(B)}};
+  case AEONCC::LES:
+    return {AEONForms::M_sflesi, {value(A), value(B)}};
+  case AEONCC::LEU:
+    return {AEONForms::M_sfleui, {value(A), value(B)}};
+  }
+  llvm_unreachable("bad AEON condition code for a constant compare");
+}
+
+/// The mnemonic of an instruction that is one mnemonic with the same
+/// operands in the same order.
+static bool plainMnemonic(unsigned Opcode, Mnemonic &M) {
+  switch (Opcode) {
+#define PLAIN(Instruction, Name)                                               \
+  case AEON::Instruction:                                                      \
+    M = AEONForms::M_##Name;                                                   \
+    return true;
+    PLAIN(ADD, add)
+    PLAIN(AND, and)
+    PLAIN(OR, or)
+    PLAIN(XOR, xor)
+    PLAIN(MUL, mul)
+    PLAIN(SUB, sub)
+    PLAIN(SLL, sll)
+    PLAIN(SRL, srl)
+    PLAIN(SRA, sra)
+    PLAIN(DIV, div)
+    PLAIN(DIVU, divu)
+    PLAIN(ADDI, addi)
+    PLAIN(ORI, ori)
+    PLAIN(ANDI, andi)
+    PLAIN(XORI, xori)
+    PLAIN(MULI, muli)
+    PLAIN(SLLI, slli)
+    PLAIN(SRLI, srli)
+    PLAIN(SRAI, srai)
+    PLAIN(EXTBS, extbs)
+    PLAIN(EXTHS, exths)
+    PLAIN(EXTBZ, extbz)
+    PLAIN(EXTHZ, exthz)
+    PLAIN(ROR, ror)
+    PLAIN(RORI, rori)
+    PLAIN(CLZ, clz)
+    PLAIN(FF1, ff1)
+    PLAIN(MOV, mov)
+    PLAIN(MOVHI, movhi)
+    PLAIN(MOVI, movi)
+    PLAIN(LWZ, lwz)
+    PLAIN(LHZ, lhz)
+    PLAIN(LHS, lhs)
+    PLAIN(LBZ, lbz)
+    PLAIN(LBS, lbs)
+    PLAIN(SW, sw)
+    PLAIN(SH, sh)
+    PLAIN(SB, sb)
+    PLAIN(J, j)
+    PLAIN(TAILJ, j)
+    PLAIN(JR, jr)
+    PLAIN(TAILJR, jr)
+    PLAIN(JAL, jal)
+    PLAIN(JALR, jalr)
+    PLAIN(RFE, rfe)
+#undef PLAIN
+  default:
+    return false;
+  }
+}
+
+/// The mnemonics an instruction is printed as. False for the two that are
+/// the vendor assembler's compare-and-branch macros (BCC, BCCI) and for
+/// anything that is not an AEON instruction.
+static bool parts(const MachineInstr &MI, SmallVectorImpl<Part> &Out) {
+  auto Op = [&](unsigned I) { return value(MI.getOperand(I)); };
+
+  Mnemonic M;
+  if (plainMnemonic(MI.getOpcode(), M)) {
+    Part P{M, {}};
+    for (const MachineOperand &MO : MI.explicit_operands())
+      P.Operands.push_back(value(MO));
+    Out.push_back(std::move(P));
+    return true;
+  }
+
+  switch (MI.getOpcode()) {
+  default:
+    return false;
+  case AEON::RET:
+    Out.push_back({AEONForms::M_jr, {FormOperand::reg(AEON::R9)}});
+    return true;
+  case AEON::TRAP:
+    Out.push_back({AEONForms::M_trap, {FormOperand::imm(0)}});
+    return true;
+  case AEON::MFSPR:
+    Out.push_back({AEONForms::M_mfspr, {Op(0), FormOperand::reg(AEON::R0), Op(1)}});
+    return true;
+  case AEON::MTSPR:
+    Out.push_back({AEONForms::M_mtspr, {FormOperand::reg(AEON::R0), Op(0), Op(1)}});
+    return true;
+  case AEON::LWZGOT:
+    Out.push_back({AEONForms::M_lwz, {Op(0), FormOperand::reg(AEON::R2), Op(1)}});
+    return true;
+  // (lo, hi) = (al, ah) op (bl, bh)
+  case AEON::ADD64:
+    Out.push_back({AEONForms::M_add, {Op(0), Op(2), Op(4)}});
+    Out.push_back({AEONForms::M_addc, {Op(1), Op(3), Op(5)}});
+    return true;
+  case AEON::SUB64:
+    Out.push_back({AEONForms::M_sub, {Op(0), Op(2), Op(4)}});
+    Out.push_back({AEONForms::M_subb, {Op(1), Op(3), Op(5)}});
+    return true;
+  // (lo, hi) = a * b
+  case AEON::UMUL64:
+  case AEON::SMUL64:
+    Out.push_back({MI.getOpcode() == AEON::UMUL64 ? AEONForms::M_mulu
+                                                  : AEONForms::M_mul,
+                   {Op(0), Op(2), Op(3)}});
+    Out.push_back({AEONForms::M_mfspri, {Op(1), FormOperand::imm(0x2808)}});
+    return true;
+  // (cc, ra, constant, target)
+  case AEON::BCCIW:
+    Out.push_back(compare(MI.getOperand(0), MI.getOperand(1),
+                          MI.getOperand(2)));
+    Out.push_back({AEONForms::M_bf, {Op(3)}});
+    return true;
+  // rd = (ra <cc> rb) ? rt : rf, as (rd, cc, ra, rb, rt, rf)
+  case AEON::SELECT_CC:
+  case AEON::SELECT_CC_RI:
+  case AEON::SELECT_CC_IR:
+  case AEON::SELECT_CC_II:
+  case AEON::SELECT_CCI:
+  case AEON::SELECT_CCI_RI:
+  case AEON::SELECT_CCI_IR:
+  case AEON::SELECT_CCI_II: {
+    Out.push_back(compare(MI.getOperand(1), MI.getOperand(2),
+                          MI.getOperand(3)));
+    bool TrueIsReg = MI.getOperand(4).isReg();
+    bool FalseIsReg = MI.getOperand(5).isReg();
+    Out.push_back({TrueIsReg ? (FalseIsReg ? AEONForms::M_cmov
+                                           : AEONForms::M_cmovri)
+                             : (FalseIsReg ? AEONForms::M_cmovir
+                                           : AEONForms::M_cmovii),
+                   {Op(0), Op(4), Op(5)}});
+    return true;
+  }
+  }
+}
+
+unsigned AEONInstrInfo::getInstSizeInBytes(const MachineInstr &MI) const {
+  if (MI.isMetaInstruction())
+    return 0;
+  if (MI.isInlineAsm()) {
+    const MachineFunction &MF = *MI.getMF();
+    return getInlineAsmLength(MI.getOperand(0).getSymbolName(),
+                              MF.getTarget().getMCAsmInfo());
+  }
+
+  // "l.b<cc>": the vendor assembler makes it one four-byte compare-and-
+  // branch (three, against a constant of three bits, if the target is near
+  // enough), or a three-byte compare and a branch on the flag of up to four.
+  if (MI.getOpcode() == AEON::BCC || MI.getOpcode() == AEON::BCCI)
+    return 7;
+
+  SmallVector<Part, 2> Parts;
+  if (!parts(MI, Parts))
+    return MI.getDesc().getSize();
+
+  unsigned Size = 0;
+  for (const Part &P : Parts) {
+    unsigned Encoding = AEONForms::choose(*this, P.M, P.Operands);
+    // Operands nothing holds are an error the assembler will report.
+    Size += Encoding ? get(Encoding).getSize() : 4;
+  }
+  return Size;
 }
