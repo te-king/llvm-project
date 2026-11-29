@@ -39,6 +39,45 @@ using namespace llvm;
 // Incoming stack arguments and the callee-saved slots are reached from r22,
 // everything else from r1.
 
+// Shared save and restore routines (the "save-restore" feature, for code
+// size). A function that saves three or more registers does not store and
+// reload each one itself. Its registers go into fixed places counted down
+// from the stack pointer on entry: r9 at -4, r10 at -8, and so on up to r22
+// at -56. The prologue is then
+//
+//   b.mov  r24,r1              ; r24 = stack pointer on entry
+//   b.addi r1,r1,-<frame>
+//   b.mov  r23,r9              ; the call below changes r9
+//   b.jal  __aeon_save_<n>     ; stores r23 (as r9), r10 ... r<8+n>
+//
+// and a return is
+//
+//   b.addi r23,r1,<frame>      ; r23 = stack pointer on entry
+//   b.j    __aeon_restore_<n>  ; reloads r9 ... r<8+n>, r1 = r23, returns
+//
+// The routines (AEONAsmPrinter.cpp) are one run of stores or loads entered
+// at the n-th from the end, so the registers are always r9 up to some
+// register without gaps; one the function does not change is saved all the
+// same. The stack pointer is below everything that is stored or loaded
+// throughout, so an interrupt at any point is harmless. r23 and r24 are
+// free at both ends of a function: they carry neither arguments nor results
+// and are not preserved across calls. An exit by a tail call reloads the
+// registers itself, since the routine returns to the caller's caller.
+static const MCPhysReg SaveRestoreOrder[] = {
+    AEON::R9,  AEON::R10, AEON::R11, AEON::R12, AEON::R13,
+    AEON::R14, AEON::R15, AEON::R16, AEON::R17, AEON::R18,
+    AEON::R19, AEON::R20, AEON::R21, AEON::R22};
+
+static unsigned saveRestoreCount(const MachineFunction &MF) {
+  return MF.getInfo<AEONMachineFunctionInfo>()->getSaveRestoreCount();
+}
+
+static const char *saveRestoreSymbol(MachineFunction &MF, bool Save) {
+  std::string Name = (Save ? "__aeon_save_" : "__aeon_restore_") +
+                     std::to_string(saveRestoreCount(MF));
+  return MF.createExternalSymbolName(Name);
+}
+
 // The size of the callee-saved area in a realigned frame, kept a multiple of
 // the stack alignment so the stack pointer is aligned at every step.
 static unsigned calleeSavedAreaSize(const MachineFrameInfo &MFI) {
@@ -120,10 +159,81 @@ void AEONFrameLowering::determineCalleeSaves(MachineFunction &MF,
   if (hasFP(MF))
     SavedRegs.set(AEON::R22);
   // The prologue sets r2 by calling __set_gp, which also changes r9.
-  if (MF.getInfo<AEONMachineFunctionInfo>()->usesGlobalPointer()) {
+  auto *FuncInfo = MF.getInfo<AEONMachineFunctionInfo>();
+  if (FuncInfo->usesGlobalPointer()) {
     SavedRegs.set(AEON::R2);
     SavedRegs.set(AEON::R9);
   }
+
+  // Use the shared save and restore routines? Not where the frame is laid
+  // out in a special way or the entry and exit are not the ordinary ones.
+  const Function &F = MF.getFunction();
+  FuncInfo->setSaveRestoreCount(0);
+  if (!STI.hasSaveRestore() || F.hasFnAttribute("interrupt") ||
+      F.hasFnAttribute(Attribute::Naked) || F.isVarArg() || hasFP(MF) ||
+      FuncInfo->usesGlobalPointer())
+    return;
+  unsigned Saved = 0, Count = 0;
+  for (unsigned I = 0; I != std::size(SaveRestoreOrder); ++I)
+    if (SavedRegs.test(SaveRestoreOrder[I])) {
+      ++Saved;
+      Count = I + 1;
+    }
+  // Two registers are as short stored in place.
+  if (Saved < 3)
+    return;
+  for (unsigned I = 0; I != Count; ++I)
+    SavedRegs.set(SaveRestoreOrder[I]);
+  FuncInfo->setSaveRestoreCount(Count);
+}
+
+// With the shared routines every register has its fixed place below the
+// stack pointer on entry.
+bool AEONFrameLowering::assignCalleeSavedSpillSlots(
+    MachineFunction &MF, const TargetRegisterInfo * /*TRI*/,
+    std::vector<CalleeSavedInfo> &CSI) const {
+  unsigned Count = saveRestoreCount(MF);
+  if (!Count)
+    return false;
+  if (CSI.size() != Count)
+    report_fatal_error("AEON: unexpected registers to save");
+  MachineFrameInfo &MFI = MF.getFrameInfo();
+  for (unsigned I = 0; I != Count; ++I) {
+    if (CSI[I].getReg() != SaveRestoreOrder[I])
+      report_fatal_error("AEON: unexpected order of registers to save");
+    CSI[I].setFrameIdx(MFI.CreateFixedSpillStackObject(4, -4 * (int)(I + 1)));
+  }
+  return true;
+}
+
+// With the shared routines the prologue saves the registers (emitPrologue).
+bool AEONFrameLowering::spillCalleeSavedRegisters(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator /*MI*/,
+    ArrayRef<CalleeSavedInfo> CSI, const TargetRegisterInfo * /*TRI*/) const {
+  if (!saveRestoreCount(*MBB.getParent()))
+    return false;
+  for (const CalleeSavedInfo &CS : CSI)
+    if (!MBB.isLiveIn(CS.getReg()))
+      MBB.addLiveIn(CS.getReg());
+  return true;
+}
+
+// With the shared routines a return reloads nothing here (emitEpilogue
+// jumps to the routine); a tail call reloads every register in place.
+bool AEONFrameLowering::restoreCalleeSavedRegisters(
+    MachineBasicBlock &MBB, MachineBasicBlock::iterator MI,
+    MutableArrayRef<CalleeSavedInfo> CSI,
+    const TargetRegisterInfo *TRI) const {
+  if (!saveRestoreCount(*MBB.getParent()))
+    return false;
+  if (MI != MBB.end() && MI->getOpcode() == AEON::RET)
+    return true;
+  const AEONInstrInfo &TII = *STI.getInstrInfo();
+  for (const CalleeSavedInfo &CS : reverse(CSI))
+    TII.loadRegFromStackSlot(MBB, MI, CS.getReg(), CS.getFrameIdx(),
+                             TRI->getMinimalPhysRegClass(CS.getReg()),
+                             Register(), 0, MachineInstr::FrameDestroy);
+  return true;
 }
 
 // In a frame that may exceed the reach of a 16-bit displacement, building an
@@ -168,6 +278,11 @@ void AEONFrameLowering::emitPrologue(MachineFunction &MF,
   // only the callee-saved area is allocated here.
   const uint64_t FirstAdjust =
       Realign ? calleeSavedAreaSize(MFI) : MFI.getStackSize();
+  const unsigned SharedSave = saveRestoreCount(MF);
+  if (SharedSave)
+    BuildMI(MBB, MBBI, DL, TII.get(AEON::MOV), AEON::R24)
+        .addReg(AEON::R1)
+        .setMIFlag(MachineInstr::FrameSetup);
   adjustStack(MBB, MBBI, DL, -(int64_t)FirstAdjust, MachineInstr::FrameSetup);
 
   // Frame information for debuggers and unwinders. The canonical frame
@@ -187,10 +302,26 @@ void AEONFrameLowering::emitPrologue(MachineFunction &MF,
   // of the prologue: mark them so, and attribute them to the function's
   // opening line rather than to the first statement after them.
   const std::vector<CalleeSavedInfo> &CSI = MFI.getCalleeSavedInfo();
-  for (unsigned I = 0, E = CSI.size(); I != E && MBBI != MBB.end(); ++I) {
-    MBBI->setFlag(MachineInstr::FrameSetup);
-    MBBI->setDebugLoc(DebugLoc());
-    ++MBBI;
+  if (SharedSave) {
+    // The shared routine stores them: see the top of this file.
+    BuildMI(MBB, MBBI, DL, TII.get(AEON::MOV), AEON::R23)
+        .addReg(AEON::R9)
+        .setMIFlag(MachineInstr::FrameSetup);
+    MachineInstrBuilder Call =
+        BuildMI(MBB, MBBI, DL, TII.get(AEON::JAL))
+            .addExternalSymbol(saveRestoreSymbol(MF, /*Save=*/true))
+            .addReg(AEON::R23, RegState::Implicit | RegState::Kill)
+            .addReg(AEON::R24, RegState::Implicit | RegState::Kill)
+            .setMIFlag(MachineInstr::FrameSetup);
+    for (const CalleeSavedInfo &CS : CSI)
+      if (CS.getReg() != AEON::R9)
+        Call.addReg(CS.getReg(), RegState::Implicit);
+  } else {
+    for (unsigned I = 0, E = CSI.size(); I != E && MBBI != MBB.end(); ++I) {
+      MBBI->setFlag(MachineInstr::FrameSetup);
+      MBBI->setDebugLoc(DebugLoc());
+      ++MBBI;
+    }
   }
   if (EmitCFI)
     for (const CalleeSavedInfo &CS : CSI)
@@ -252,6 +383,41 @@ void AEONFrameLowering::emitEpilogue(MachineFunction &MF,
     BuildMI(MBB, RestoreI, DL, TII.get(AEON::MOV), AEON::R1)
         .addReg(AEON::R22)
         .setMIFlag(MachineInstr::FrameDestroy);
+  }
+
+  // A return through the shared restore routine: it takes the stack pointer
+  // the function was entered with in r23 and does the rest.
+  if (saveRestoreCount(MF) && MBBI != MBB.end() &&
+      MBBI->getOpcode() == AEON::RET) {
+    int64_t Size = MFI.getStackSize();
+    if (isInt<16>(Size)) {
+      BuildMI(MBB, MBBI, DL, TII.get(AEON::ADDI), AEON::R23)
+          .addReg(AEON::R1)
+          .addImm(Size)
+          .setMIFlag(MachineInstr::FrameDestroy);
+    } else {
+      BuildMI(MBB, MBBI, DL, TII.get(AEON::MOVHI), AEON::R23)
+          .addImm((uint32_t)Size >> 16)
+          .setMIFlag(MachineInstr::FrameDestroy);
+      BuildMI(MBB, MBBI, DL, TII.get(AEON::ORI), AEON::R23)
+          .addReg(AEON::R23)
+          .addImm(Size & 0xffff)
+          .setMIFlag(MachineInstr::FrameDestroy);
+      BuildMI(MBB, MBBI, DL, TII.get(AEON::ADD), AEON::R23)
+          .addReg(AEON::R1)
+          .addReg(AEON::R23, RegState::Kill)
+          .setMIFlag(MachineInstr::FrameDestroy);
+    }
+    MachineInstrBuilder Jump =
+        BuildMI(MBB, MBBI, DL, TII.get(AEON::TAILJ))
+            .addExternalSymbol(saveRestoreSymbol(MF, /*Save=*/false))
+            .addReg(AEON::R23, RegState::Implicit | RegState::Kill)
+            .setMIFlag(MachineInstr::FrameDestroy);
+    // What the return carried: the registers holding the result.
+    for (const MachineOperand &MO : MBBI->implicit_operands())
+      Jump.add(MO);
+    MBB.erase(MBBI);
+    return;
   }
 
   // In a realigned frame r22 (now back in r1) is the bottom of the

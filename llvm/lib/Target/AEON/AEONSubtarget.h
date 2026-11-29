@@ -26,6 +26,7 @@ public:
   bool hasMulI() const { return HasMulI; }
   bool hasXorI() const { return HasXorI; }
   bool hasLHS() const { return HasLHS; }
+  bool hasSaveRestore() const { return HasSaveRestore; }
 
   const AEONInstrInfo *getInstrInfo() const override { return &InstrInfo; }
   const TargetFrameLowering *getFrameLowering() const override {
@@ -51,6 +52,7 @@ private:
   bool HasMulI = false;
   bool HasXorI = false;
   bool HasLHS = false;
+  bool HasSaveRestore = false;
   AEONInstrInfo InstrInfo;
   AEONFrameLowering FrameLowering;
   AEONTargetLowering TLInfo;

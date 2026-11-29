@@ -28,6 +28,12 @@ def FeatureXorI : SubtargetFeature<"xori", "HasXorI", "true",
 def FeatureLHS : SubtargetFeature<"lhs", "HasLHS", "true",
                                   "Sign-extending 16-bit load (b.lhs)">;
 
+// Code size: functions that save three or more registers call shared
+// routines to save and restore them (see AEONFrameLowering.cpp).
+def FeatureSaveRestore
+    : SubtargetFeature<"save-restore", "HasSaveRestore", "true",
+                       "Save and restore registers through shared routines">;
+
 include "AEONInstrInfo.td"
 
 defm : RemapAllTargetPseudoPointerOperands<GPR>;

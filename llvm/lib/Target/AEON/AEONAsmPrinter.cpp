@@ -44,6 +44,7 @@ public:
 
 private:
   bool NeedSetGP = false;
+  bool NeedSaveRestore = false;
   bool lowerOperand(const MachineOperand &MO, MCOperand &MCOp) const;
   MCOperand lowerSymbolOperand(const MachineOperand &MO, MCSymbol *Sym) const;
 };
@@ -117,6 +118,8 @@ bool AEONAsmPrinter::lowerOperand(const MachineOperand &MO,
 
 bool AEONAsmPrinter::runOnMachineFunction(MachineFunction &MF) {
   NeedSetGP |= MF.getInfo<AEONMachineFunctionInfo>()->usesGlobalPointer();
+  NeedSaveRestore |=
+      MF.getInfo<AEONMachineFunctionInfo>()->getSaveRestoreCount() != 0;
   return AsmPrinter::runOnMachineFunction(MF);
 }
 
@@ -125,6 +128,36 @@ bool AEONAsmPrinter::runOnMachineFunction(MachineFunction &MF) {
 // compiler's, word for word, and like there one copy survives per program.
 // It changes r9, which its callers have saved, and nothing else.
 void AEONAsmPrinter::emitEndOfAsmFile(Module &M) {
+  // The shared save and restore routines (AEONFrameLowering.cpp): a run of
+  // stores, or of loads, entered at the n-th from the end to handle r9 up to
+  // r<8+n>. __aeon_save_<n> takes the stack pointer the function was entered
+  // with in r24 and the function's r9 in r23; __aeon_restore_<n> takes that
+  // stack pointer in r23, makes it the stack pointer again and returns to
+  // the function's caller. One copy of each survives per program.
+  if (NeedSaveRestore) {
+    for (bool Save : {true, false}) {
+      const char *Kind = Save ? "__aeon_save_" : "__aeon_restore_";
+      std::string Text;
+      raw_string_ostream OS(Text);
+      OS << "\t.section\t.text." << Kind << ",\"axG\",@progbits," << Kind
+         << "1,comdat\n";
+      for (unsigned N = 14; N >= 1; --N) {
+        OS << "\t.global\t" << Kind << N << "\n\t.hidden\t" << Kind << N
+           << "\n\t.type\t" << Kind << N << ", @function\n"
+           << Kind << N << ":\n";
+        int Offset = -4 * (int)N;
+        if (Save)
+          OS << "\tb.sw\t" << Offset << "(r24),r" << (N == 1 ? 23 : 8 + N)
+             << "\n";
+        else
+          OS << "\tb.lwz\tr" << 8 + N << "," << Offset << "(r23)\n";
+      }
+      if (!Save)
+        OS << "\tb.mov\tr1,r23\n";
+      OS << "\tb.jr\tr9\n";
+      OutStreamer->emitRawText(Text);
+    }
+  }
   if (!NeedSetGP)
     return;
   OutStreamer->emitRawText(
