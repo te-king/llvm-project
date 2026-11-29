@@ -30,6 +30,16 @@ public:
 
   bool mayBeEmittedAsTailCall(const CallInst *CI) const override;
 
+  // A constant is kept apart from the symbol it is added to, so that the
+  // symbol's address is formed once for all the accesses near it. The
+  // instruction selector puts the constant into the symbol where the address
+  // has a single use.
+  bool isOffsetFoldingLegal(const GlobalAddressSDNode *GA) const override {
+    return false;
+  }
+
+  SDValue PerformDAGCombine(SDNode *N, DAGCombinerInfo &DCI) const override;
+
 private:
   SDValue lowerBR_CC(SDValue Op, SelectionDAG &DAG) const;
   SDValue lowerSELECT_CC(SDValue Op, SelectionDAG &DAG) const;

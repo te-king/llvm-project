@@ -360,6 +360,88 @@ SDValue AEONTargetLowering::lowerSETCC(SDValue Op, SelectionDAG &DAG) const {
                      DAG.getConstant(0, DL, MVT::i32));
 }
 
+// The condition that holds exactly when "LHS <CC> RHS" does not, by the same
+// rules as AEONInstrInfo::reverseBranchCondition: against a constant every
+// condition has a direct opposite; between registers the orderings flip
+// between strict and non-strict and the operands trade places.
+static AEONCC::CondCode invertAEONCC(AEONCC::CondCode CC, SDValue &LHS,
+                                     SDValue &RHS) {
+  switch (CC) {
+  case AEONCC::EQ:
+    return AEONCC::NE;
+  case AEONCC::NE:
+    return AEONCC::EQ;
+  case AEONCC::LES:
+    return AEONCC::GTS;
+  case AEONCC::LEU:
+    return AEONCC::GTU;
+  default:
+    break;
+  }
+  // The constant forms take 16 bits; a larger constant is in a register and
+  // compared like one.
+  auto *C = dyn_cast<ConstantSDNode>(RHS);
+  if (C && isInt<16>(C->getSExtValue()) &&
+      (CC == AEONCC::GTS || CC == AEONCC::GTU))
+    return CC == AEONCC::GTS ? AEONCC::LES : AEONCC::LEU;
+  std::swap(LHS, RHS);
+  switch (CC) {
+  case AEONCC::GTS:
+    return AEONCC::GES;
+  case AEONCC::GES:
+    return AEONCC::GTS;
+  case AEONCC::GTU:
+    return AEONCC::GEU;
+  case AEONCC::GEU:
+    return AEONCC::GTU;
+  default:
+    llvm_unreachable("bad AEON condition code");
+  }
+}
+
+// A branch or a select that tests a truth value another compare has just put
+// into a register, "(a <cc> b ? 1 : 0) != 0", tests a <cc> b itself instead.
+// These arise when the legalizer expands something into a compare after the
+// generic combines that would have merged the two have run.
+SDValue AEONTargetLowering::PerformDAGCombine(SDNode *N,
+                                              DAGCombinerInfo &DCI) const {
+  SelectionDAG &DAG = DCI.DAG;
+  bool IsBranch = N->getOpcode() == AEONISD::BR_CC;
+  if (!IsBranch && N->getOpcode() != AEONISD::SELECT_CC)
+    return SDValue();
+  // BR_CC: chain, target, cc, lhs, rhs. SELECT_CC: cc, lhs, rhs, true, false.
+  unsigned First = IsBranch ? 2 : 0;
+  auto CC = (AEONCC::CondCode)N->getConstantOperandVal(First);
+  SDValue Inner = N->getOperand(First + 1);
+  if ((CC != AEONCC::EQ && CC != AEONCC::NE) ||
+      !isNullConstant(N->getOperand(First + 2)) ||
+      Inner.getOpcode() != AEONISD::SELECT_CC || !Inner.hasOneUse())
+    return SDValue();
+  auto *InnerT = dyn_cast<ConstantSDNode>(Inner.getOperand(3));
+  auto *InnerF = dyn_cast<ConstantSDNode>(Inner.getOperand(4));
+  if (!InnerT || !InnerF || InnerT->isZero() == InnerF->isZero())
+    return SDValue();
+
+  // The outer test holds when the inner compare does, or when it does not.
+  bool Same = (CC == AEONCC::NE) == !InnerT->isZero();
+  auto InnerCC = (AEONCC::CondCode)Inner.getConstantOperandVal(0);
+  SDValue LHS = Inner.getOperand(1), RHS = Inner.getOperand(2);
+  SDLoc DL(N);
+  if (IsBranch) {
+    if (!Same)
+      InnerCC = invertAEONCC(InnerCC, LHS, RHS);
+    return DAG.getNode(AEONISD::BR_CC, DL, MVT::Other, N->getOperand(0),
+                       N->getOperand(1),
+                       DAG.getTargetConstant(InnerCC, DL, MVT::i32), LHS, RHS);
+  }
+  SDValue TrueV = N->getOperand(3), FalseV = N->getOperand(4);
+  if (!Same)
+    std::swap(TrueV, FalseV);
+  return DAG.getNode(AEONISD::SELECT_CC, DL, MVT::i32,
+                     DAG.getTargetConstant(InnerCC, DL, MVT::i32), LHS, RHS,
+                     TrueV, FalseV);
+}
+
 //===----------------------------------------------------------------------===//
 // Addresses
 //===----------------------------------------------------------------------===//
