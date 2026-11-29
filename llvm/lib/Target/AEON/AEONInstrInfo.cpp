@@ -269,22 +269,19 @@ bool AEONInstrInfo::reverseBranchCondition(
 using AEONForms::FormOperand;
 using Mnemonic = AEONForms::AEONMnemonics;
 
-namespace {
-/// One mnemonic with its operands, in the order of its encodings' lists.
-struct Part {
-  Mnemonic M;
-  SmallVector<FormOperand, 4> Operands;
-};
-} // namespace
+using Part = AEONInstrInfo::Part;
 
 static FormOperand value(const MachineOperand &MO) {
+  FormOperand F = FormOperand::symbol();
   if (MO.isReg())
-    return MO.getReg().isPhysical() ? FormOperand::reg(MO.getReg().id())
-                                    : FormOperand::anyReg();
-  if (MO.isImm())
-    return FormOperand::imm(MO.getImm());
-  // A symbol, a block, or a stack slot whose offset is not known yet.
-  return FormOperand::symbol();
+    F = MO.getReg().isPhysical() ? FormOperand::reg(MO.getReg().id())
+                                 : FormOperand::anyReg();
+  else if (MO.isImm())
+    F = FormOperand::imm(MO.getImm());
+  // Otherwise a symbol, a block, or a stack slot whose offset is not known
+  // yet.
+  F.From = &MO;
+  return F;
 }
 
 /// The compare that sets the flag for "a <cc> b", with b a register or a
@@ -389,10 +386,7 @@ static bool plainMnemonic(unsigned Opcode, Mnemonic &M) {
   }
 }
 
-/// The mnemonics an instruction is printed as. False for the two that are
-/// the vendor assembler's compare-and-branch macros (BCC, BCCI) and for
-/// anything that is not an AEON instruction.
-static bool parts(const MachineInstr &MI, SmallVectorImpl<Part> &Out) {
+bool AEONInstrInfo::parts(const MachineInstr &MI, SmallVectorImpl<Part> &Out) {
   auto Op = [&](unsigned I) { return value(MI.getOperand(I)); };
 
   Mnemonic M;

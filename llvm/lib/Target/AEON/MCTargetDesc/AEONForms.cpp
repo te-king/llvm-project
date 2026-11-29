@@ -1,7 +1,10 @@
 //===-- AEONForms.cpp - Which encoding an instruction gets ----------------===//
 
 #include "AEONForms.h"
+#include "AEONMCAsmInfo.h"
 #include "AEONMCTargetDesc.h"
+#include "llvm/MC/MCExpr.h"
+#include "llvm/ADT/StringTable.h"
 #include "llvm/MC/MCInstrInfo.h"
 #include "llvm/Support/MathExtras.h"
 
@@ -33,6 +36,7 @@ struct AEONFormEntry {
   AEONMnemonics Mnemonic;
   uint8_t Order;
   unsigned Encoding;
+  StringTable::Offset Text;
 };
 using namespace AEON; // the table names encodings without it
 #define GET_AEONFormTable_DECL
@@ -50,7 +54,10 @@ static bool holds(const MCInstrDesc &Encoding,
   for (unsigned I = 0; I < Operands.size(); ++I) {
     const FormOperand &Operand = Operands[I];
     if (const AEONOp::Shape *Shape = AEONOp::shape(Encoding.operands()[I])) {
-      if (Operand.K == FormOperand::Symbol) {
+      if (Operand.K == FormOperand::Label && Shape->Relative) {
+        // Any: the assembler widens it as needed.
+      } else if (Operand.K == FormOperand::Symbol ||
+                 Operand.K == FormOperand::Label) {
         if (Encoding.getSize() != 4)
           return false;
       } else if (Operand.K != FormOperand::Constant || !Shape->holds(Operand.V)) {
@@ -80,4 +87,52 @@ unsigned AEONForms::choose(const MCInstrInfo &MII, AEONMnemonics Mnemonic,
     if (holds(MII.get(Form->Encoding), Operands))
       return Form->Encoding;
   }
+}
+
+unsigned AEONForms::widen(const MCInstrInfo &MII, unsigned Encoding,
+                          ArrayRef<FormOperand> Operands) {
+  const AEONFormEntry *Form = lookupAEONFormByEncoding(Encoding);
+  if (!Form)
+    return 0;
+  for (unsigned Order = Form->Order + 1;; ++Order) {
+    const AEONFormEntry *Next = lookupAEONForm(Form->Mnemonic, Order);
+    if (!Next)
+      return 0;
+    if (holds(MII.get(Next->Encoding), Operands))
+      return Next->Encoding;
+  }
+}
+
+bool AEONForms::mnemonicOf(unsigned Opcode, AEONMnemonics &Mnemonic) {
+  const AEONFormEntry *Form = lookupAEONFormByEncoding(Opcode);
+  if (!Form)
+    return false;
+  Mnemonic = Form->Mnemonic;
+  return true;
+}
+
+bool AEONForms::mnemonicNamed(StringRef Text, AEONMnemonics &Mnemonic) {
+  const AEONFormEntry *Form = lookupAEONFormByText(Text, 0);
+  if (!Form)
+    return false;
+  Mnemonic = Form->Mnemonic;
+  return true;
+}
+
+unsigned AEONForms::encodingOfSize(const MCInstrInfo &MII,
+                                   AEONMnemonics Mnemonic, unsigned Bytes) {
+  for (unsigned Order = 0;; ++Order) {
+    const AEONFormEntry *Form = lookupAEONForm(Mnemonic, Order);
+    if (!Form)
+      return 0;
+    if (MII.get(Form->Encoding).getSize() == Bytes)
+      return Form->Encoding;
+  }
+}
+
+AEONForms::FormOperand::Kind AEONForms::symbolKind(const MCExpr *Expr) {
+  if (const auto *SE = dyn_cast<MCSpecifierExpr>(Expr))
+    if (SE->getSpecifier() != AEON::S_None && SE->getSpecifier() != AEON::S_PLT)
+      return FormOperand::Symbol;
+  return FormOperand::Label;
 }

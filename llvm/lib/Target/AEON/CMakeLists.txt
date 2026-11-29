@@ -6,6 +6,7 @@ tablegen(LLVM AEONGenAsmWriter.inc -gen-asm-writer)
 tablegen(LLVM AEONGenCallingConv.inc -gen-callingconv)
 tablegen(LLVM AEONGenDAGISel.inc -gen-dag-isel)
 tablegen(LLVM AEONGenInstrInfo.inc -gen-instr-info)
+tablegen(LLVM AEONGenMCCodeEmitter.inc -gen-emitter)
 tablegen(LLVM AEONGenRegisterInfo.inc -gen-register-info)
 tablegen(LLVM AEONGenSDNodeInfo.inc -gen-sd-node-info)
 tablegen(LLVM AEONGenSearchableTables.inc -gen-searchable-tables)
@@ -33,6 +34,7 @@ add_llvm_target(AEONCodeGen
   AEONDesc
   AEONInfo
   MC
+  MCParser
   SelectionDAG
   Support
   Target
@@ -42,5 +44,6 @@ add_llvm_target(AEONCodeGen
   AEON
   )
 
+add_subdirectory(AsmParser)
 add_subdirectory(MCTargetDesc)
 add_subdirectory(TargetInfo)

@@ -1,5 +1,8 @@
 add_llvm_component_library(LLVMAEONDesc
+  AEONAsmBackend.cpp
+  AEONELFObjectWriter.cpp
   AEONForms.cpp
+  AEONMCCodeEmitter.cpp
   AEONInstPrinter.cpp
   AEONMCAsmInfo.cpp
   AEONMCTargetDesc.cpp

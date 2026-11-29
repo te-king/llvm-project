@@ -12,10 +12,12 @@
 #define LLVM_LIB_TARGET_AEON_MCTARGETDESC_AEONFORMS_H
 
 #include "llvm/ADT/ArrayRef.h"
+#include "llvm/ADT/StringRef.h"
 #include "llvm/MC/MCInstrDesc.h"
 #include <cstdint>
 
 namespace llvm {
+class MCExpr;
 class MCInstrInfo;
 
 namespace AEONOp {
@@ -86,14 +88,20 @@ struct FormOperand {
     Constant,    // V is the number
     Symbol,      // an address or a distance only the linker or a later pass
                  // knows
+    Label,       // the same, when writing machine code: a branch distance is
+                 // then given the shortest encoding, which the assembler
+                 // widens as far as it turns out to need
   };
   Kind K;
   int64_t V = 0;
+  /// Whatever the operand was made from, for whoever made it.
+  const void *From = nullptr;
 
   static FormOperand reg(unsigned R) { return {Register, R}; }
   static FormOperand anyReg() { return {AnyRegister}; }
   static FormOperand imm(int64_t N) { return {Constant, N}; }
   static FormOperand symbol() { return {Symbol}; }
+  static FormOperand label() { return {Label}; }
 };
 
 /// The encoding (an opcode) for a mnemonic with these operands, which are in
@@ -104,6 +112,28 @@ struct FormOperand {
 /// encoding holds the operands.
 unsigned choose(const MCInstrInfo &MII, AEONMnemonics Mnemonic,
                 ArrayRef<FormOperand> Operands);
+
+/// How a symbol among the operands counts when machine code is written. A
+/// bare one may be a branch target, which starts as the shortest branch and
+/// is widened later; so may a call through the linker's stub, plt(), which
+/// is an ordinary call if the function turns out to be in the same section.
+/// Anything else marked for the linker takes the long form at once.
+FormOperand::Kind symbolKind(const MCExpr *Expr);
+
+/// The next encoding the vendor assembler would try after Encoding that holds
+/// the operands, or 0 if there is none.
+unsigned widen(const MCInstrInfo &MII, unsigned Encoding,
+               ArrayRef<FormOperand> Operands);
+
+/// The mnemonic an encoding belongs to. False if Opcode is not an encoding.
+bool mnemonicOf(unsigned Opcode, AEONMnemonics &Mnemonic);
+
+/// A mnemonic by its text without the "b.", "addi" say.
+bool mnemonicNamed(StringRef Text, AEONMnemonics &Mnemonic);
+
+/// The mnemonic's encoding of so many bytes, or 0.
+unsigned encodingOfSize(const MCInstrInfo &MII, AEONMnemonics Mnemonic,
+                        unsigned Bytes);
 
 } // namespace AEONForms
 } // namespace llvm

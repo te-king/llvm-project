@@ -348,6 +348,11 @@ void MCObjectFileInfo::initMachOMCObjectFileInfo(const Triple &T) {
 
 void MCObjectFileInfo::initELFMCObjectFileInfo(const Triple &T, bool Large) {
   switch (T.getArch()) {
+  case Triple::aeon:
+    // As the vendor assembler writes the frame table: addresses, since it
+    // has no relocation for a distance to another section.
+    FDECFIEncoding = dwarf::DW_EH_PE_sdata4;
+    break;
   case Triple::mips:
   case Triple::mipsel:
   case Triple::mips64:

@@ -2,7 +2,9 @@
 #define LLVM_LIB_TARGET_AEON_AEONINSTRINFO_H
 
 #include "AEONRegisterInfo.h"
+#include "MCTargetDesc/AEONForms.h"
 #include "MCTargetDesc/AEONMCTargetDesc.h"
+#include "llvm/ADT/SmallVector.h"
 #include "llvm/CodeGen/TargetInstrInfo.h"
 
 #define GET_INSTRINFO_HEADER
@@ -24,6 +26,17 @@ public:
   /// settled yet (a branch distance, an address, a register or stack slot
   /// not yet assigned).
   unsigned getInstSizeInBytes(const MachineInstr &MI) const override;
+
+  /// One mnemonic with its operands, in the order of its encodings' lists.
+  /// An operand's From is the MachineOperand it stands for, if any.
+  struct Part {
+    AEONForms::AEONMnemonics M;
+    SmallVector<AEONForms::FormOperand, 4> Operands;
+  };
+  /// The mnemonics an instruction is written as. False for the two that are
+  /// a compare-and-branch not yet decided (BCC, BCCI) and for anything that
+  /// is not an AEON instruction.
+  static bool parts(const MachineInstr &MI, SmallVectorImpl<Part> &Out);
 
   Register isLoadFromStackSlot(const MachineInstr &MI,
                                int &FrameIndex) const override;

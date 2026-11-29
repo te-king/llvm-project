@@ -1,4 +1,5 @@
 #include "AEON.h"
+#include "AEONInstrInfo.h"
 #include "AEONMachineFunctionInfo.h"
 #include "AEONTargetMachine.h"
 #include "MCTargetDesc/AEONInstPrinter.h"
@@ -11,6 +12,10 @@
 #include "llvm/MC/MCContext.h"
 #include "llvm/MC/MCExpr.h"
 #include "llvm/MC/MCInst.h"
+#include "llvm/MC/MCParser/MCAsmParser.h"
+#include "llvm/MC/MCParser/MCTargetAsmParser.h"
+#include "llvm/Support/MemoryBuffer.h"
+#include "llvm/Support/SourceMgr.h"
 #include "llvm/MC/MCStreamer.h"
 #include "llvm/MC/MCSymbol.h"
 #include "llvm/MC/TargetRegistry.h"
@@ -53,6 +58,8 @@ private:
   bool NeedSetGP = false;
   bool NeedSaveRestore = false;
   bool lowerOperand(const MachineOperand &MO, MCOperand &MCOp) const;
+  void emitEncodings(const MachineInstr *MI);
+  void emitAssembly(StringRef Text);
   MCOperand lowerSymbolOperand(const MachineOperand &MO, MCSymbol *Sym) const;
 };
 
@@ -162,12 +169,12 @@ void AEONAsmPrinter::emitEndOfAsmFile(Module &M) {
       if (!Save)
         OS << "\tb.mov\tr1,r23\n";
       OS << "\tb.jr\tr9\n";
-      OutStreamer->emitRawText(Text);
+      emitAssembly(Text);
     }
   }
   if (!NeedSetGP)
     return;
-  OutStreamer->emitRawText(
+  emitAssembly(
       "\t.section\t.text.__set_gp,\"axG\",@progbits,__set_gp,comdat\n"
       "\t.global\t__set_gp\n"
       "\t.hidden\t__set_gp\n"
@@ -186,9 +193,92 @@ void AEONAsmPrinter::emitEndOfAsmFile(Module &M) {
       "\t.size\t__set_gp, .-__set_gp\n");
 }
 
+// Assembly this file writes itself (the helper routines): as it is when the
+// output is assembly, through the assembly parser when it is machine code.
+void AEONAsmPrinter::emitAssembly(StringRef Text) {
+  if (OutStreamer->hasRawTextSupport()) {
+    OutStreamer->emitRawText(Text);
+    return;
+  }
+  SourceMgr SrcMgr;
+  SrcMgr.AddNewSourceBuffer(MemoryBuffer::getMemBufferCopy(Text, "<AEON>"),
+                            SMLoc());
+  std::unique_ptr<MCAsmParser> Parser(
+      createMCAsmParser(SrcMgr, OutContext, *OutStreamer, MAI));
+  std::unique_ptr<MCTargetAsmParser> TargetParser(
+      TM.getTarget().createMCAsmParser(TM.getMCSubtargetInfo(), *Parser,
+                                       *TM.getMCInstrInfo()));
+  if (!TargetParser)
+    report_fatal_error("AEON: machine code needs the assembly parser");
+  Parser->setTargetParser(*TargetParser);
+  if (Parser->Run(/*NoInitialTextSection=*/true, /*NoFinalize=*/true))
+    report_fatal_error("AEON: could not assemble a helper routine");
+}
+
+// Writing machine code: an instruction becomes the encodings it is made of,
+// each the one the vendor assembler would choose for the operands. A branch
+// starts as its shortest encoding and the assembler widens it as needed.
+void AEONAsmPrinter::emitEncodings(const MachineInstr *MI) {
+  const AEONInstrInfo &TII =
+      *static_cast<const AEONInstrInfo *>(MF->getSubtarget().getInstrInfo());
+  auto Lower = [&](const MachineOperand &MO) {
+    MCOperand Op;
+    lowerOperand(MO, Op);
+    return Op;
+  };
+
+  // A compare and a branch on it: (cc, ra, rb or constant, target).
+  if (MI->getOpcode() == AEON::BCC || MI->getOpcode() == AEON::BCCI) {
+    const MachineOperand &B = MI->getOperand(2);
+    unsigned Opcode = AEON::CB_F4;
+    if (B.isImm())
+      Opcode = isInt<3>(B.getImm())   ? AEON::CB_F3
+               : isInt<5>(B.getImm()) ? AEON::CB_F4
+                                      : AEON::CB_SN;
+    MCInst Inst;
+    Inst.setOpcode(Opcode);
+    for (unsigned I = 0; I != 4; ++I)
+      Inst.addOperand(Lower(MI->getOperand(I)));
+    EmitToStreamer(*OutStreamer, Inst);
+    return;
+  }
+
+  SmallVector<AEONInstrInfo::Part, 2> Parts;
+  if (!AEONInstrInfo::parts(*MI, Parts))
+    report_fatal_error("AEON: instruction with no machine code: " +
+                       Twine(TII.getName(MI->getOpcode())));
+  using AEONForms::FormOperand;
+  for (AEONInstrInfo::Part &P : Parts) {
+    MCInst Inst;
+    for (FormOperand &F : P.Operands) {
+      if (F.K == FormOperand::Register) {
+        Inst.addOperand(MCOperand::createReg(MCRegister(F.V)));
+      } else if (F.K == FormOperand::Constant) {
+        Inst.addOperand(MCOperand::createImm(F.V));
+      } else {
+        assert(F.From && "an operand from nowhere");
+        MCOperand Op = Lower(*static_cast<const MachineOperand *>(F.From));
+        F.K = AEONForms::symbolKind(Op.getExpr());
+        Inst.addOperand(Op);
+      }
+    }
+    unsigned Opcode = AEONForms::choose(TII, P.M, P.Operands);
+    if (!Opcode) {
+      MI->print(errs());
+      report_fatal_error("AEON: no encoding holds these operands");
+    }
+    Inst.setOpcode(Opcode);
+    EmitToStreamer(*OutStreamer, Inst);
+  }
+}
+
 void AEONAsmPrinter::emitInstruction(const MachineInstr *MI) {
   AEON_MC::verifyInstructionPredicates(MI->getOpcode(),
                                        getSubtargetInfo().getFeatureBits());
+  if (!OutStreamer->hasRawTextSupport()) {
+    emitEncodings(MI);
+    return;
+  }
 
   MCInst OutMI;
   OutMI.setOpcode(MI->getOpcode());

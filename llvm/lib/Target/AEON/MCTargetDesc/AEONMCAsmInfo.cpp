@@ -28,8 +28,9 @@ AEONMCAsmInfo::AEONMCAsmInfo(const Triple & /*TheTriple*/,
   SupportsCFISectionsDirective = false;
   SupportsExtendedDwarfLocDirective = false;
   EnableDwarfFileDirectoryDefault = false;
-  // There is no AEON assembly parser: inline and module-level assembly is
-  // passed through to the external assembler as written.
+  // When the output is assembly, inline and module-level assembly is passed
+  // on as written, for whichever assembler reads it. (When it is machine
+  // code the assembly parser reads it, whatever this says.)
   UseIntegratedAssembler = false;
   ExceptionsType = ExceptionHandling::DwarfCFI;
 }
@@ -53,6 +54,18 @@ void AEONMCAsmInfo::printSpecifierExpr(raw_ostream &OS,
     break;
   case AEON::S_PLT:
     OS << "plt";
+    break;
+  case AEON::S_UHI:
+    OS << "hi";
+    break;
+  case AEON::S_ULO:
+    OS << "lo";
+    break;
+  case AEON::S_GP_HI:
+    OS << "gp_minus_hi";
+    break;
+  case AEON::S_GP_LO:
+    OS << "gp_minus_lo";
     break;
   }
   OS << '(';

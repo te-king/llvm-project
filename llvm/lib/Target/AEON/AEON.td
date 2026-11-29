@@ -1,8 +1,10 @@
 //===-- AEON.td - MStar AEON R2 target description ---------*- tablegen -*-===//
 //
-// Assembly-only backend: instructions are printed as text for the vendor
-// assembler (aeon-elf-as -maeonR2 -EL -EBinst), which picks the 2/3/4-byte
-// encoding of every "b." mnemonic and relaxes branches itself.
+// Instructions are 2, 3 or 4 bytes: most mnemonics have several encodings
+// and get the shortest that holds their operands. The backend prints
+// assembly for the vendor assembler (aeon-elf-as -maeonR2 -EL -EBinst),
+// which makes that choice itself, or writes object files, making the same
+// choice (MCTargetDesc/AEONForms).
 //
 //===----------------------------------------------------------------------===//
 

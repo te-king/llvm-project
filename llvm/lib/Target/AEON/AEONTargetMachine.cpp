@@ -24,6 +24,9 @@ namespace {
 // so a table of "block - table" entries has to sit in the function's own
 // section, where the vendor compiler puts it too.
 class AEONTargetObjectFile : public TargetLoweringObjectFileELF {
+  // Code is not aligned: an instruction may start at any byte.
+  unsigned getTextSectionAlignment() const override { return 1; }
+
   bool shouldPutJumpTableInFunctionSection(bool UsesLabelDifference,
                                            const Function &F) const override {
     return TargetLoweringObjectFile::shouldPutJumpTableInFunctionSection(

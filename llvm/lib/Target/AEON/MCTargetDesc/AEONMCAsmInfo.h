@@ -23,7 +23,10 @@ using Specifier = uint8_t;
 // S_GOT/S_PLT are the position-independent forms: gotoff(sym) is the
 // offset of the symbol's slot from the table pointer in r2, plt(sym) a call
 // through the linker's stub.
-enum { S_None, S_HI, S_LO, S_GOT, S_PLT };
+// S_UHI/S_ULO are hi()/lo(), the plain halves, and S_GP_HI/S_GP_LO are
+// gp_minus_hi()/gp_minus_lo(): the distance from a place in the code to the
+// global offset table, which the helper that sets r2 adds to its own address.
+enum { S_None, S_HI, S_LO, S_GOT, S_PLT, S_UHI, S_ULO, S_GP_HI, S_GP_LO };
 } // namespace AEON
 
 namespace AEONII {

@@ -120,6 +120,10 @@ class AEONInst<dag outs, dag ins, string asmstr, list<dag> pattern>
   let Pattern = pattern;
   // Encodings are 2, 3 or 4 bytes and are chosen by the assembler.
   let Size = 4;
+  // These are never encoded themselves: each becomes one or more of the
+  // encodings at the end of this file (see AEONMCInstLower).
+  field bits<32> Inst = 0;
+  field bits<32> SoftFail = 0;
 }
 
 class Pseudo<dag outs, dag ins, list<dag> pattern>
@@ -430,6 +434,7 @@ let Defs = [R1], Uses = [R1] in {
 // A mnemonic, without its "b.".
 class AEONMnemonic<string name> {
   string Name = "M_" # name;
+  string Text = name;
 }
 def AEONMnemonics : GenericEnum {
   let FilterClass = "AEONMnemonic";
@@ -441,14 +446,43 @@ class AEONForm<AEONMnemonic mnemonic, int order, Instruction encoding> {
   AEONMnemonic Mnemonic = mnemonic;
   bits<8> Order = order;
   Instruction Encoding = encoding;
+  string Text = mnemonic.Text;
 }
 def AEONFormTable : GenericTable {
   let FilterClass = "AEONForm";
   let CppTypeName = "AEONFormEntry";
-  let Fields = ["Mnemonic", "Order", "Encoding"];
+  let Fields = ["Mnemonic", "Order", "Encoding", "Text"];
   string TypeOf_Mnemonic = "AEONMnemonics";
   let PrimaryKey = ["Mnemonic", "Order"];
   let PrimaryKeyName = "lookupAEONForm";
+}
+// The mnemonic an encoding belongs to, and a mnemonic by its text.
+def lookupAEONFormByEncoding : SearchIndex {
+  let Table = AEONFormTable;
+  let Key = ["Encoding"];
+}
+def lookupAEONFormByText : SearchIndex {
+  let Table = AEONFormTable;
+  let Key = ["Text", "Order"];
+}
+
+// A compare and a branch on its result, as the machine code layer holds it
+// until the distance to the target is known: (cc, ra, rb or constant,
+// target). The vendor assembler's "l.b<cc>" is the same thing. From the
+// shortest to the longest:
+//   CB_F3  one three-byte compare-and-branch (constant of 3 bits, near)
+//   CB_F4  one four-byte compare-and-branch (constant of 5 bits)
+//   CB_SN  a compare that sets the flag, and a three-byte b.bf
+//   CB_SF  the same with a four-byte b.bf
+let isBranch = 1, isTerminator = 1 in {
+  def CB_F3 : Pseudo<(outs), (ins ccop:$cc, GPR:$ra, GPR:$rb, brtarget:$t), []>
+      { let Size = 3; }
+  def CB_F4 : Pseudo<(outs), (ins ccop:$cc, GPR:$ra, GPR:$rb, brtarget:$t), []>
+      { let Size = 4; }
+  def CB_SN : Pseudo<(outs), (ins ccop:$cc, GPR:$ra, GPR:$rb, brtarget:$t), []>
+      { let Size = 7; }
+  def CB_SF : Pseudo<(outs), (ins ccop:$cc, GPR:$ra, GPR:$rb, brtarget:$t), []>
+      { let Size = 8; }
 }
 
 // A constant operand and a branch distance. The shape (see AEONBaseInfo.h)
