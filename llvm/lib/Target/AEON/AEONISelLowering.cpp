@@ -549,6 +549,21 @@ SDValue AEONTargetLowering::lowerVASTART(SDValue Op, SelectionDAG &DAG) const {
 // Atomics
 //===----------------------------------------------------------------------===//
 
+// These operations lack legalizer support for narrow and split values.
+// Expand them before type legalization using our masked compare-exchange.
+TargetLowering::AtomicExpansionKind
+AEONTargetLowering::shouldExpandAtomicRMWInIR(const AtomicRMWInst *RMW) const {
+  switch (RMW->getOperation()) {
+  case AtomicRMWInst::UIncWrap:
+  case AtomicRMWInst::UDecWrap:
+  case AtomicRMWInst::USubCond:
+  case AtomicRMWInst::USubSat:
+    return AtomicExpansionKind::CmpXChg;
+  default:
+    return TargetLowering::shouldExpandAtomicRMWInIR(RMW);
+  }
+}
+
 // The supervision register, and its interrupt enable bits: IEE (external
 // interrupts, bit 2) and TEE (tick timer, bit 1). From the vendor header
 // machine/r2_spr.h; the stock firmware masks interrupts by clearing the same
@@ -830,7 +845,8 @@ SDValue AEONTargetLowering::LowerFormalArguments(
   MachineFrameInfo &MFI = MF.getFrameInfo();
   MachineRegisterInfo &MRI = MF.getRegInfo();
 
-  if (MF.getFunction().hasFnAttribute("interrupt") && !Ins.empty())
+  if (MF.getFunction().hasFnAttribute("interrupt") &&
+      (IsVarArg || !Ins.empty()))
     report_fatal_error("AEON: an interrupt handler cannot take arguments");
 
   SmallVector<CCValAssign, 16> ArgLocs;

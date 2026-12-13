@@ -356,11 +356,18 @@ void AEONFrameLowering::emitPrologue(MachineFunction &MF,
       // the original link from the callee save before those copies run.
       if (MFI.isReturnAddressTaken())
         for (const CalleeSavedInfo &CS : CSI)
-          if (CS.getReg() == AEON::R9)
-            BuildMI(MBB, MBBI, DL, TII.get(AEON::LWZ), AEON::R9)
-                .addFrameIndex(CS.getFrameIdx())
-                .addImm(0)
-                .setMIFlag(MachineInstr::FrameSetup);
+          if (CS.getReg() == AEON::R9) {
+            auto Reload = BuildMI(MBB, MBBI, DL, TII.get(AEON::LWZ), AEON::R9);
+            // Ordinary CSR frame indices use SP at spill/restore time.
+            // After alignment only the frame pointer still names that SP.
+            if (Realign)
+              Reload.addReg(AEON::R22)
+                  .addImm(MFI.getObjectOffset(CS.getFrameIdx()) + FirstAdjust);
+            else
+              Reload.addFrameIndex(CS.getFrameIdx()).addImm(0);
+            Reload.setMIFlag(MachineInstr::FrameSetup);
+            break;
+          }
     }
   };
   if (!Realign)

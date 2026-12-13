@@ -51,3 +51,18 @@ define ptr @older_link() {
   %p = call ptr @llvm.returnaddress(i32 1)
   ret ptr %p
 }
+
+; The GP call follows realignment. The original spill is above the new SP.
+; PIC-LABEL: aligned_link:
+; PIC: b.sw [[SLOT:[0-9]+]](r1),r9
+; PIC: b.mov r22,r1
+; PIC: b.slli r1,r23,5
+; PIC: b.jal __set_gp
+; PIC-NEXT: b.lwz r9,[[SLOT]](r22)
+; PIC: b.mov r3,r9
+define ptr @aligned_link() {
+  %p = alloca i32, align 32
+  store volatile ptr %p, ptr @slot
+  %ra = call ptr @llvm.returnaddress(i32 0)
+  ret ptr %ra
+}
