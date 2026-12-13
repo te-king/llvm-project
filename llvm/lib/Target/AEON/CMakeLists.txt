@@ -25,6 +25,7 @@ add_llvm_target(AEONCodeGen
   AEONSelectionDAGInfo.cpp
   AEONSubtarget.cpp
   AEONTargetMachine.cpp
+  AEONTargetTransformInfo.cpp
 
   LINK_COMPONENTS
   Analysis
