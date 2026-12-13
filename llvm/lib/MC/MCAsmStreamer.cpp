@@ -63,10 +63,12 @@ void MCAsmBaseStreamer::addEncodingComment(const MCInst &Inst,
 
   getAssembler().getEmitter().encodeInstruction(Inst, Code, Fixups, STI);
 
-  // RISC-V instructions are always little-endian, even on BE systems.
-  bool ForceLE = getContext().getTargetTriple().isRISCV();
-
+  // RISC-V instructions are always little-endian. AEON R2 instructions
+  // are big-endian even though the data layout is little-endian.
   const MCAsmInfo &MAI = getContext().getAsmInfo();
+  const Triple &TT = getContext().getTargetTriple();
+  bool LittleEndian =
+      TT.isRISCV() || (TT.getArch() != Triple::aeon && MAI.isLittleEndian());
 
   // If we are showing fixups, create symbolic markers in the encoded
   // representation. We do this by making a per-bit map to the fixup item index,
@@ -122,10 +124,7 @@ void MCAsmBaseStreamer::addEncodingComment(const MCInst &Inst,
         unsigned Bit = (Code[I] >> J) & 1;
 
         unsigned FixupBit;
-        // RISC-V instructions are always little-endian.
-        // The FixupMap is indexed by actual bit positions in the LE
-        // instruction.
-        if (MAI.isLittleEndian() || ForceLE)
+        if (LittleEndian)
           FixupBit = I * 8 + J;
         else
           FixupBit = I * 8 + (7 - J);

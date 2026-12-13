@@ -21,7 +21,27 @@ void AEONInstPrinter::printInst(const MCInst *MI, uint64_t Address,
                                 StringRef Annot,
                                 const MCSubtargetInfo & /*STI*/,
                                 raw_ostream &O) {
-  printInstruction(MI, Address, O);
+  // The relaxing macros have no final opcode until layout. Preserve
+  // the macro so a second assembler can make the same choice.
+  switch (MI->getOpcode()) {
+  case AEON::CB_F3:
+  case AEON::CB_F4:
+  case AEON::CB_SN:
+  case AEON::CB_SF:
+    O << "\tl.b";
+    printCCOperand(MI, 0, O);
+    if (MI->getOperand(2).isImm())
+      O << 'i';
+    O << '\t';
+    printOperand(MI, 1, O);
+    O << ',';
+    printOperand(MI, 2, O);
+    O << ',';
+    printOperand(MI, 3, O);
+    break;
+  default:
+    printInstruction(MI, Address, O);
+  }
   printAnnotation(O, Annot);
 }
 

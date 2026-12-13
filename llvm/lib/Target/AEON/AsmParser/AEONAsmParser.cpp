@@ -231,7 +231,20 @@ bool AEONAsmParser::compareAndBranch(StringRef Name, SMLoc Loc,
     Inst.addOperand(MCOperand::createReg(Ops[Swap ? 1 : 0].R));
     Inst.addOperand(MCOperand::createReg(Ops[Swap ? 0 : 1].R));
   }
-  Inst.addOperand(MCOperand::createExpr(Ops[2].E));
+  // As with b.beqi, a numeric operand is a byte displacement. Anchor
+  // it at the macro start so a split compare and branch still reaches
+  // the same address. A bare constant fixup would branch to an absolute
+  // address and force the longest encoding.
+  const MCExpr *Target = Ops[2].E;
+  int64_t Distance;
+  if (Target->evaluateAsAbsolute(Distance)) {
+    MCSymbol *Start = getContext().createTempSymbol();
+    getParser().getStreamer().emitLabel(Start);
+    Target = MCBinaryExpr::createAdd(
+        MCSymbolRefExpr::create(Start, getContext()),
+        MCConstantExpr::create(Distance, getContext()), getContext());
+  }
+  Inst.addOperand(MCOperand::createExpr(Target));
   Inst.setOpcode(Opcode);
   Pending.push_back(Inst);
   return false;

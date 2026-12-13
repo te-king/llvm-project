@@ -10,10 +10,8 @@
 // target is in the same section and the distance is already in the
 // instruction, and a difference of two labels in code that is written out as
 // data gets one too. Both are made here as the vendor assembler makes them.
-// Not made are its alignment relocations (R_AEON_ALIGN), and line and frame
-// tables are written with their distances worked out; so objects from here
-// with alignment inside code or with debug information are for linking
-// without --relax.
+// Line and frame tables still use fixed distances. Link objects containing
+// debug information without --relax.
 //
 //===----------------------------------------------------------------------===//
 
@@ -80,8 +78,11 @@ public:
   }
 
   MCFixupKindInfo getFixupKindInfo(MCFixupKind Kind) const override {
+    // MCAsmStreamer counts from the most significant bit of the first
+    // instruction byte. Data difference fixups cover the whole field.
     static const MCFixupKindInfo Infos[AEON::NumTargetFixupKinds] = {
-#define X(Name, Reloc, LowBit, Bits, Bytes, How) {#Name, LowBit, Bits, 0},
+#define X(Name, Reloc, LowBit, Bits, Bytes, How)                               \
+  {#Name, Bytes * 8 - LowBit - Bits, Bits, 0},
         AEON_FIXUPS(X)
 #undef X
     };
@@ -107,9 +108,16 @@ public:
   bool relaxAlign(MCFragment &F, unsigned &Size) override;
   bool relaxDwarfCFA(MCFragment &F) const override;
 
-  // Padding is zero bytes, as the vendor assembler's is.
   bool writeNopData(raw_ostream &OS, uint64_t Count,
                     const MCSubtargetInfo *) const override {
+    // Three zero bytes encode b.nop 0. A partial instruction would
+    // consume bytes from the following instruction.
+    // Use at most two short nops. Only section-end padding can be
+    // a single byte.
+    while (Count >= 2 && Count % 3) {
+      OS << "\x80\x01";
+      Count -= 2;
+    }
     OS.write_zeros(Count);
     return true;
   }
@@ -292,9 +300,22 @@ void AEONAsmBackend::applyFixup(const MCFragment &F, const MCFixup &Fixup,
 // Alignment inside code: the padding it needs now, with a relocation that
 // tells the vendor linker the alignment, as the vendor assembler's does, so
 // that the linker can keep it if it shortens instructions before it.
-bool AEONAsmBackend::relaxAlign(MCFragment &F, unsigned &) {
+bool AEONAsmBackend::relaxAlign(MCFragment &F, unsigned &Size) {
   if (!F.getParent()->isText() || F.getAlignment() == Align(1))
     return false;
+  // There is no one-byte nop. For an interior gap move to the next
+  // alignment boundary. The final alignment added by the ELF streamer
+  // only has an empty data fragment after it and needs no executable nop.
+  if (Size == 1 && F.getNext() &&
+      (F.getNext()->getNext() || F.getNext()->getFixedSize()))
+    Size += F.getAlignment().value();
+  // A previous relaxation pass may have needed less padding.
+  unsigned Max = F.getAlignMaxBytesToEmit();
+  if (Max < F.getAlignment().value() && Size > Max) {
+    F.clearVarFixups();
+    Size = 0;
+    return true;
+  }
   const MCExpr *Power =
       MCConstantExpr::create(Log2(F.getAlignment()), getContext());
   F.setVarFixups({MCFixup::create(
