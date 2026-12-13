@@ -181,7 +181,9 @@ void AEONFrameLowering::determineCalleeSaves(MachineFunction &MF,
   FuncInfo->setSaveRestoreCount(0);
   // The shared helpers have multiple entry points and no unwind rows.
   // Use inline saves whenever the caller requires frame information.
+  // The shared save call would overwrite an incoming r9 live-in.
   if (!STI.hasSaveRestore() || MF.needsFrameMoves() ||
+      MF.getFrameInfo().isReturnAddressTaken() ||
       F.hasFnAttribute("interrupt") || F.hasFnAttribute(Attribute::Naked) ||
       F.isVarArg() || hasFP(MF) || FuncInfo->usesGlobalPointer())
     return;
@@ -331,6 +333,9 @@ void AEONFrameLowering::emitPrologue(MachineFunction &MF,
         Call.addReg(CS.getReg(), RegState::Implicit);
   } else {
     for (const CalleeSavedInfo &CS : CSI) {
+      // The incoming link may also feed llvm.returnaddress.
+      if (CS.getReg() == AEON::R9 && MFI.isReturnAddressTaken())
+        MBBI->clearRegisterKills(AEON::R9, STI.getRegisterInfo());
       MBBI->setFlag(MachineInstr::FrameSetup);
       MBBI->setDebugLoc(DebugLoc());
       ++MBBI;
@@ -343,10 +348,20 @@ void AEONFrameLowering::emitPrologue(MachineFunction &MF,
 
   // r2 = global offset table pointer, now that r2 and r9 are saved.
   auto SetGP = [&] {
-    if (MF.getInfo<AEONMachineFunctionInfo>()->usesGlobalPointer())
+    if (MF.getInfo<AEONMachineFunctionInfo>()->usesGlobalPointer()) {
       BuildMI(MBB, MBBI, DL, TII.get(AEON::JAL))
           .addExternalSymbol("__set_gp")
           .setMIFlag(MachineInstr::FrameSetup);
+      // The prologue precedes the entry block's live-in copies. Recover
+      // the original link from the callee save before those copies run.
+      if (MFI.isReturnAddressTaken())
+        for (const CalleeSavedInfo &CS : CSI)
+          if (CS.getReg() == AEON::R9)
+            BuildMI(MBB, MBBI, DL, TII.get(AEON::LWZ), AEON::R9)
+                .addFrameIndex(CS.getFrameIdx())
+                .addImm(0)
+                .setMIFlag(MachineInstr::FrameSetup);
+    }
   };
   if (!Realign)
     SetGP();

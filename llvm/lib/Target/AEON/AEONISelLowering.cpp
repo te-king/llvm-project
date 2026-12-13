@@ -149,6 +149,23 @@ AEONTargetLowering::AEONTargetLowering(const TargetMachine &TM,
 SDValue AEONTargetLowering::LowerOperation(SDValue Op,
                                            SelectionDAG &DAG) const {
   switch (Op.getOpcode()) {
+  case ISD::FRAMEADDR:
+  case ISD::RETURNADDR: {
+    // There is no ABI frame chain to walk for older frames.
+    SDLoc DL(Op);
+    if (Op.getConstantOperandVal(0) != 0)
+      return DAG.getConstant(0, DL, MVT::i32);
+    MachineFunction &MF = DAG.getMachineFunction();
+    MachineFrameInfo &MFI = MF.getFrameInfo();
+    if (Op.getOpcode() == ISD::FRAMEADDR) {
+      MFI.setFrameAddressIsTaken(true);
+      return DAG.getCopyFromReg(DAG.getEntryNode(), DL, AEON::R22, MVT::i32);
+    }
+    // Capture the incoming link even when the intrinsic follows a call.
+    MFI.setReturnAddressIsTaken(true);
+    Register Link = MF.addLiveIn(AEON::R9, &AEON::GPRRegClass);
+    return DAG.getCopyFromReg(DAG.getEntryNode(), DL, Link, MVT::i32);
+  }
   case ISD::BR_CC:
     return lowerBR_CC(Op, DAG);
   case ISD::SELECT_CC:
@@ -1136,35 +1153,25 @@ AEONTargetLowering::getRegForInlineAsmConstraint(const TargetRegisterInfo *TRI,
 void AEONTargetLowering::LowerAsmOperandForConstraint(
     SDValue Op, StringRef Constraint, std::vector<SDValue> &Ops,
     SelectionDAG &DAG) const {
-  if (Constraint.size() == 1) {
-    bool Known = true;
-    bool Fits = false;
+  if (Constraint == "I" || Constraint == "K" || Constraint == "L" ||
+      Constraint == "O") {
+    // Leaving Ops empty reports an invalid operand. Check the original
+    // width before extracting a host integer, including for i128 inputs.
     auto *C = dyn_cast<ConstantSDNode>(Op);
-    int64_t Val = C ? C->getSExtValue() : 0;
-    switch (Constraint[0]) {
-    default:
-      Known = false;
-      break;
-    case 'I':
-      Fits = C && isInt<16>(Val);
-      break;
-    case 'K':
-      Fits = C && isUInt<16>(C->getZExtValue());
-      Val = C ? C->getZExtValue() : 0;
-      break;
-    case 'L':
-      Fits = C && isUInt<5>(C->getZExtValue());
-      break;
-    case 'O':
-      Fits = C && Val == 0;
-      break;
-    }
-    if (Known) {
-      // Leaving Ops empty reports an invalid operand for the constraint.
-      if (Fits)
-        Ops.push_back(DAG.getSignedTargetConstant(Val, SDLoc(Op), MVT::i32));
+    if (!C)
       return;
+    const APInt &Val = C->getAPIntValue();
+    if (Constraint == "I") {
+      if (Val.isSignedIntN(16))
+        Ops.push_back(DAG.getSignedTargetConstant(Val.getSExtValue(), SDLoc(Op),
+                                                  MVT::i32));
+    } else if ((Constraint == "K" && Val.isIntN(16)) ||
+               (Constraint == "L" && Val.isIntN(5)) || Val.isZero()) {
+      // Both K and L are unsigned, even for e.g. i5 31.
+      Ops.push_back(DAG.getTargetConstant(Val.getZExtValue(), SDLoc(Op),
+                                          MVT::i32));
     }
+    return;
   }
   TargetLowering::LowerAsmOperandForConstraint(Op, Constraint, Ops, DAG);
 }
