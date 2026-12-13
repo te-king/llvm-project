@@ -39,6 +39,9 @@ BitVector AEONRegisterInfo::getReservedRegs(const MachineFunction &MF) const {
   Reserved.set(AEON::R2); // global offset table pointer in PIC, else unused
   if (MF.getSubtarget().getFrameLowering()->hasFP(MF))
     Reserved.set(AEON::R22);
+  // A dynamic allocation moves SP after the fixed locals were aligned.
+  if (MF.getFrameInfo().hasVarSizedObjects() && hasStackRealignment(MF))
+    Reserved.set(AEON::R21);
   return Reserved;
 }
 

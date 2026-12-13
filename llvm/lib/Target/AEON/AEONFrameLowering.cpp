@@ -37,7 +37,8 @@ using namespace llvm;
 //   r1       ->  +---------------------------+   aligned
 //
 // Incoming stack arguments and the callee-saved slots are reached from r22,
-// everything else from r1.
+// everything else from r1. With dynamic allocas r21 retains the aligned
+// base of the fixed locals while r1 moves below it.
 
 // Shared save and restore routines (the "save-restore" feature, for code
 // size). A function that saves three or more registers does not store and
@@ -96,6 +97,13 @@ static bool isCalleeSavedSlot(const MachineFrameInfo &MFI, int FI) {
   return false;
 }
 
+// The large adjustment needs r23. In an interrupt handler it must happen
+// between the saves and restores, even when no realignment is needed.
+static bool hasLargeInterruptFrame(const MachineFunction &MF) {
+  return MF.getFunction().hasFnAttribute("interrupt") &&
+         !isInt<16>(MF.getFrameInfo().getStackSize());
+}
+
 // Where a stack object lives: register plus offset. This is what frame index
 // elimination and debug information both use.
 StackOffset
@@ -104,6 +112,10 @@ AEONFrameLowering::getFrameIndexReference(const MachineFunction &MF, int FI,
   const MachineFrameInfo &MFI = MF.getFrameInfo();
   const TargetRegisterInfo *TRI = STI.getRegisterInfo();
   int64_t Offset = MFI.getObjectOffset(FI);
+  if (hasLargeInterruptFrame(MF) && isCalleeSavedSlot(MFI, FI)) {
+    FrameReg = AEON::R1;
+    return StackOffset::getFixed(Offset + calleeSavedAreaSize(MFI));
+  }
   if (!TRI->hasStackRealignment(MF)) {
     FrameReg = hasFP(MF) ? AEON::R22 : AEON::R1;
     return StackOffset::getFixed(Offset + MFI.getStackSize());
@@ -112,7 +124,7 @@ AEONFrameLowering::getFrameIndexReference(const MachineFunction &MF, int FI,
     FrameReg = AEON::R22;
     return StackOffset::getFixed(Offset + calleeSavedAreaSize(MFI));
   }
-  FrameReg = AEON::R1;
+  FrameReg = MFI.hasVarSizedObjects() ? AEON::R21 : AEON::R1;
   return StackOffset::getFixed(Offset + MFI.getStackSize());
 }
 
@@ -163,10 +175,14 @@ void AEONFrameLowering::determineCalleeSaves(MachineFunction &MF,
   TargetFrameLowering::determineCalleeSaves(MF, SavedRegs, RS);
   if (hasFP(MF))
     SavedRegs.set(AEON::R22);
-  // Realignment uses r23 after the saves. An interrupt can arrive with
-  // every GPR live, even if the handler body does not mention r23.
-  if (MF.getFunction().hasFnAttribute("interrupt") &&
+  if (MF.getFrameInfo().hasVarSizedObjects() &&
       STI.getRegisterInfo()->hasStackRealignment(MF))
+    SavedRegs.set(AEON::R21);
+  // Both realignment and large frames use r23 after the saves. Allow
+  // room for spills, alignment and the emergency slot in the estimate.
+  if (MF.getFunction().hasFnAttribute("interrupt") &&
+      (STI.getRegisterInfo()->hasStackRealignment(MF) ||
+       !isInt<15>(MF.getFrameInfo().estimateStackSize(MF))))
     SavedRegs.set(AEON::R23);
   // The prologue sets r2 by calling __set_gp, which also changes r9.
   auto *FuncInfo = MF.getInfo<AEONMachineFunctionInfo>();
@@ -270,11 +286,6 @@ void AEONFrameLowering::emitPrologue(MachineFunction &MF,
   if (MF.getFunction().hasFnAttribute(Attribute::Naked))
     return;
   MachineFrameInfo &MFI = MF.getFrameInfo();
-  // The scratch register used for a large stack adjustment is not free on
-  // entry to an interrupt handler.
-  if (MF.getFunction().hasFnAttribute("interrupt") &&
-      !isInt<16>(MFI.getStackSize() + 8))
-    report_fatal_error("AEON: interrupt handler frame too large");
   // Keep the stack pointer 8-byte aligned in every function, including ones
   // that make no calls the compiler can see: inline assembly may call out,
   // and an interrupt handler may run on top of any frame.
@@ -284,15 +295,13 @@ void AEONFrameLowering::emitPrologue(MachineFunction &MF,
   DebugLoc DL;
 
   const bool Realign = STI.getRegisterInfo()->hasStackRealignment(MF);
-  if (Realign && MFI.hasVarSizedObjects())
-    report_fatal_error("AEON: over-aligned locals together with "
-                       "variable-sized stack objects are not supported");
 
   // Normally the whole frame is allocated first and the callee-saved stores
-  // that follow are addressed from the new stack pointer. When realigning,
-  // only the callee-saved area is allocated here.
+  // that follow are addressed from the new stack pointer. Realigned
+  // frames and large interrupt frames allocate the save area first.
+  const bool SplitIRQ = hasLargeInterruptFrame(MF) && !Realign;
   const uint64_t FirstAdjust =
-      Realign ? calleeSavedAreaSize(MFI) : MFI.getStackSize();
+      (Realign || SplitIRQ) ? calleeSavedAreaSize(MFI) : MFI.getStackSize();
   const unsigned SharedSave = saveRestoreCount(MF);
   if (SharedSave)
     BuildMI(MBB, MBBI, DL, TII.get(AEON::MOV), AEON::R24)
@@ -373,6 +382,12 @@ void AEONFrameLowering::emitPrologue(MachineFunction &MF,
   if (!Realign)
     SetGP();
 
+  if (SplitIRQ) {
+    adjustStack(MBB, MBBI, DL, -(int64_t)(MFI.getStackSize() - FirstAdjust),
+                MachineInstr::FrameSetup);
+    if (EmitCFI)
+      BuildCFI(MCCFIInstruction::cfiDefCfaOffset(nullptr, MFI.getStackSize()));
+  }
   if (!hasFP(MF))
     return;
 
@@ -402,6 +417,10 @@ void AEONFrameLowering::emitPrologue(MachineFunction &MF,
       .addReg(AEON::R23, RegState::Kill)
       .addImm(Shift)
       .setMIFlag(MachineInstr::FrameSetup);
+  if (MFI.hasVarSizedObjects())
+    BuildMI(MBB, MBBI, DL, TII.get(AEON::MOV), AEON::R21)
+        .addReg(AEON::R1)
+        .setMIFlag(MachineInstr::FrameSetup);
   SetGP();
 }
 
@@ -415,8 +434,9 @@ void AEONFrameLowering::emitEpilogue(MachineFunction &MF,
   DebugLoc DL = MBBI != MBB.end() ? MBBI->getDebugLoc() : DebugLoc();
 
   const bool Realign = STI.getRegisterInfo()->hasStackRealignment(MF);
+  const bool SplitIRQ = hasLargeInterruptFrame(MF) && !Realign;
   const uint64_t Adjust =
-      Realign ? calleeSavedAreaSize(MFI) : MFI.getStackSize();
+      (Realign || SplitIRQ) ? calleeSavedAreaSize(MFI) : MFI.getStackSize();
   auto EmitCFI = [&](MachineBasicBlock::iterator At,
                      const MCCFIInstruction &Inst) {
     BuildMI(MBB, At, DL, TII.get(TargetOpcode::CFI_INSTRUCTION))
@@ -435,7 +455,14 @@ void AEONFrameLowering::emitEpilogue(MachineFunction &MF,
       if (MF.needsFrameMoves())
         EmitCFI(RestoreI,
                 MCCFIInstruction::cfiDefCfa(
-                    nullptr, MRI->getDwarfRegNum(AEON::R1, true), Adjust));
+                    nullptr, MRI->getDwarfRegNum(AEON::R1, true),
+                    SplitIRQ ? MFI.getStackSize() : Adjust));
+    }
+    if (SplitIRQ) {
+      adjustStack(MBB, RestoreI, DL, MFI.getStackSize() - Adjust,
+                  MachineInstr::FrameDestroy);
+      if (MF.needsFrameMoves())
+        EmitCFI(RestoreI, MCCFIInstruction::cfiDefCfaOffset(nullptr, Adjust));
     }
     if (MF.needsFrameMoves())
       while (RestoreI != MBBI) {
