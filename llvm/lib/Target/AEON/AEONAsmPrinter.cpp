@@ -180,7 +180,7 @@ void AEONAsmPrinter::emitEndOfAsmFile(Module &M) {
       "\t.hidden\t__set_gp\n"
       "\t.type\t__set_gp, @function\n"
       "__set_gp:\n"
-      "\tb.addi\tr1,r1,-4\n"
+      "\tb.addi\tr1,r1,-8\n"
       "\tb.sw\t0(r1),r9\n"
       "\tb.jal\t1f\n"
       "1:\n"
@@ -188,7 +188,7 @@ void AEONAsmPrinter::emitEndOfAsmFile(Module &M) {
       "\tb.movhi\tr2,gp_minus_hi(1b)\n"
       "\tb.add\tr2,r2,r9\n"
       "\tb.lwz\tr9,0(r1)\n"
-      "\tb.addi\tr1,r1,4\n"
+      "\tb.addi\tr1,r1,8\n"
       "\tb.jr\tr9\n"
       "\t.size\t__set_gp, .-__set_gp\n");
 }

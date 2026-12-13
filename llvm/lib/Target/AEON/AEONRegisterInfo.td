@@ -21,5 +21,6 @@ def GPR : RegisterClass<"AEON", [i32], 32,
          R2, R1, R0)>;
 
 // Registers that can hold the target of an indirect tail call: caller-saved
-// (so the epilogue does not reload them) and not used for arguments.
-def TGPR : RegisterClass<"AEON", [i32], 32, (add (sequence "R%i", 23, 31))>;
+// (so the epilogue does not reload them), excluding argument registers
+// and r23, which adjustStack may overwrite before the jump.
+def TGPR : RegisterClass<"AEON", [i32], 32, (add (sequence "R%i", 24, 31))>;

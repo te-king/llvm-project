@@ -45,9 +45,23 @@ AEONTargetMachine::AEONTargetMachine(const Target &T, const Triple &TT,
           T, TT.computeDataLayout(), TT, Cpu, FeatureString, Options,
           RM.value_or(Reloc::Static),
           getEffectiveCodeModel(CodeModel, CodeModel::Small), OptLevel),
-      Subtarget(TT, Cpu, FeatureString, *this),
       TLOF(std::make_unique<AEONTargetObjectFile>()) {
   initAsmInfo();
+  setCFIFixup(true);
+}
+
+const AEONSubtarget *
+AEONTargetMachine::getSubtargetImpl(const Function &F) const {
+  Attribute CPUAttr = F.getFnAttribute("target-cpu");
+  Attribute FSAttr = F.getFnAttribute("target-features");
+  StringRef CPU =
+      CPUAttr.isValid() ? CPUAttr.getValueAsString() : getTargetCPU();
+  StringRef FS =
+      FSAttr.isValid() ? FSAttr.getValueAsString() : getTargetFeatureString();
+  auto &ST = Subtargets[(CPU + ":" + FS).str()];
+  if (!ST)
+    ST = std::make_unique<AEONSubtarget>(getTargetTriple(), CPU, FS, *this);
+  return ST.get();
 }
 
 MachineFunctionInfo *AEONTargetMachine::createMachineFunctionInfo(

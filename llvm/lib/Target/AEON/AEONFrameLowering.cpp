@@ -81,7 +81,12 @@ static const char *saveRestoreSymbol(MachineFunction &MF, bool Save) {
 // The size of the callee-saved area in a realigned frame, kept a multiple of
 // the stack alignment so the stack pointer is aligned at every step.
 static unsigned calleeSavedAreaSize(const MachineFrameInfo &MFI) {
-  return alignTo(4 * MFI.getCalleeSavedInfo().size(), 8);
+  // A variadic function can have fixed argument spills above the saves.
+  // Cover them too before writing anything below the incoming SP.
+  int64_t Bottom = 0;
+  for (const CalleeSavedInfo &CS : MFI.getCalleeSavedInfo())
+    Bottom = std::min(Bottom, MFI.getObjectOffset(CS.getFrameIdx()));
+  return alignTo(-Bottom, 8);
 }
 
 static bool isCalleeSavedSlot(const MachineFrameInfo &MFI, int FI) {
@@ -158,6 +163,11 @@ void AEONFrameLowering::determineCalleeSaves(MachineFunction &MF,
   TargetFrameLowering::determineCalleeSaves(MF, SavedRegs, RS);
   if (hasFP(MF))
     SavedRegs.set(AEON::R22);
+  // Realignment uses r23 after the saves. An interrupt can arrive with
+  // every GPR live, even if the handler body does not mention r23.
+  if (MF.getFunction().hasFnAttribute("interrupt") &&
+      STI.getRegisterInfo()->hasStackRealignment(MF))
+    SavedRegs.set(AEON::R23);
   // The prologue sets r2 by calling __set_gp, which also changes r9.
   auto *FuncInfo = MF.getInfo<AEONMachineFunctionInfo>();
   if (FuncInfo->usesGlobalPointer()) {
@@ -169,9 +179,11 @@ void AEONFrameLowering::determineCalleeSaves(MachineFunction &MF,
   // out in a special way or the entry and exit are not the ordinary ones.
   const Function &F = MF.getFunction();
   FuncInfo->setSaveRestoreCount(0);
-  if (!STI.hasSaveRestore() || F.hasFnAttribute("interrupt") ||
-      F.hasFnAttribute(Attribute::Naked) || F.isVarArg() || hasFP(MF) ||
-      FuncInfo->usesGlobalPointer())
+  // The shared helpers have multiple entry points and no unwind rows.
+  // Use inline saves whenever the caller requires frame information.
+  if (!STI.hasSaveRestore() || MF.needsFrameMoves() ||
+      F.hasFnAttribute("interrupt") || F.hasFnAttribute(Attribute::Naked) ||
+      F.isVarArg() || hasFP(MF) || FuncInfo->usesGlobalPointer())
     return;
   unsigned Saved = 0, Count = 0;
   for (unsigned I = 0; I != std::size(SaveRestoreOrder); ++I)
@@ -179,8 +191,9 @@ void AEONFrameLowering::determineCalleeSaves(MachineFunction &MF,
       ++Saved;
       Count = I + 1;
     }
+  // Avoid paying for a long run of unused registers on a small stack.
   // Two registers are as short stored in place.
-  if (Saved < 3)
+  if (Saved < 3 || Count > Saved + 1)
     return;
   for (unsigned I = 0; I != Count; ++I)
     SavedRegs.set(SaveRestoreOrder[I]);
@@ -317,23 +330,26 @@ void AEONFrameLowering::emitPrologue(MachineFunction &MF,
       if (CS.getReg() != AEON::R9)
         Call.addReg(CS.getReg(), RegState::Implicit);
   } else {
-    for (unsigned I = 0, E = CSI.size(); I != E && MBBI != MBB.end(); ++I) {
+    for (const CalleeSavedInfo &CS : CSI) {
       MBBI->setFlag(MachineInstr::FrameSetup);
       MBBI->setDebugLoc(DebugLoc());
       ++MBBI;
+      if (EmitCFI)
+        BuildCFI(MCCFIInstruction::createOffset(
+            nullptr, MRI->getDwarfRegNum(CS.getReg(), true),
+            MFI.getObjectOffset(CS.getFrameIdx())));
     }
   }
-  if (EmitCFI)
-    for (const CalleeSavedInfo &CS : CSI)
-      BuildCFI(MCCFIInstruction::createOffset(
-          nullptr, MRI->getDwarfRegNum(CS.getReg(), true),
-          MFI.getObjectOffset(CS.getFrameIdx())));
 
   // r2 = global offset table pointer, now that r2 and r9 are saved.
-  if (MF.getInfo<AEONMachineFunctionInfo>()->usesGlobalPointer())
-    BuildMI(MBB, MBBI, DL, TII.get(AEON::JAL))
-        .addExternalSymbol("__set_gp")
-        .setMIFlag(MachineInstr::FrameSetup);
+  auto SetGP = [&] {
+    if (MF.getInfo<AEONMachineFunctionInfo>()->usesGlobalPointer())
+      BuildMI(MBB, MBBI, DL, TII.get(AEON::JAL))
+          .addExternalSymbol("__set_gp")
+          .setMIFlag(MachineInstr::FrameSetup);
+  };
+  if (!Realign)
+    SetGP();
 
   if (!hasFP(MF))
     return;
@@ -350,18 +366,21 @@ void AEONFrameLowering::emitPrologue(MachineFunction &MF,
     return;
 
   // Allocate the rest and round the stack pointer down to the alignment the
-  // locals need. Shifting the low bits out and back needs no scratch register.
+  // locals need. Keep r1 usable if interrupted between the shifts.
+  // Forced realignment ("stackrealign") must honor the ABI even with
+  // only word-aligned locals, e.g. on entry from foreign firmware.
   adjustStack(MBB, MBBI, DL, -(int64_t)(MFI.getStackSize() - FirstAdjust),
               MachineInstr::FrameSetup);
-  unsigned Shift = Log2(MFI.getMaxAlign());
-  BuildMI(MBB, MBBI, DL, TII.get(AEON::SRLI), AEON::R1)
+  unsigned Shift = Log2(std::max(getStackAlign(), MFI.getMaxAlign()));
+  BuildMI(MBB, MBBI, DL, TII.get(AEON::SRLI), AEON::R23)
       .addReg(AEON::R1)
       .addImm(Shift)
       .setMIFlag(MachineInstr::FrameSetup);
   BuildMI(MBB, MBBI, DL, TII.get(AEON::SLLI), AEON::R1)
-      .addReg(AEON::R1)
+      .addReg(AEON::R23, RegState::Kill)
       .addImm(Shift)
       .setMIFlag(MachineInstr::FrameSetup);
+  SetGP();
 }
 
 void AEONFrameLowering::emitEpilogue(MachineFunction &MF,
@@ -373,16 +392,36 @@ void AEONFrameLowering::emitEpilogue(MachineFunction &MF,
   MachineBasicBlock::iterator MBBI = MBB.getFirstTerminator();
   DebugLoc DL = MBBI != MBB.end() ? MBBI->getDebugLoc() : DebugLoc();
 
-  if (hasFP(MF)) {
-    // r1 = r22 must happen before the callee-saved reloads, because one of
-    // them overwrites r22.
-    MachineBasicBlock::iterator RestoreI = MBBI;
-    const std::vector<CalleeSavedInfo> &CSI = MFI.getCalleeSavedInfo();
-    for (unsigned I = 0, E = CSI.size(); I != E && RestoreI != MBB.begin(); ++I)
-      --RestoreI;
-    BuildMI(MBB, RestoreI, DL, TII.get(AEON::MOV), AEON::R1)
-        .addReg(AEON::R22)
+  const bool Realign = STI.getRegisterInfo()->hasStackRealignment(MF);
+  const uint64_t Adjust =
+      Realign ? calleeSavedAreaSize(MFI) : MFI.getStackSize();
+  auto EmitCFI = [&](MachineBasicBlock::iterator At,
+                     const MCCFIInstruction &Inst) {
+    BuildMI(MBB, At, DL, TII.get(TargetOpcode::CFI_INSTRUCTION))
+        .addCFIIndex(MF.addFrameInst(Inst))
         .setMIFlag(MachineInstr::FrameDestroy);
+  };
+  if (!saveRestoreCount(MF)) {
+    // PEI inserts one reload per saved register immediately before MBBI.
+    auto RestoreI = std::prev(MBBI, MFI.getCalleeSavedInfo().size());
+    const auto *MRI = MF.getContext().getRegisterInfo();
+    if (hasFP(MF)) {
+      // Switch the CFA to r1 before reloading r22.
+      BuildMI(MBB, RestoreI, DL, TII.get(AEON::MOV), AEON::R1)
+          .addReg(AEON::R22)
+          .setMIFlag(MachineInstr::FrameDestroy);
+      if (MF.needsFrameMoves())
+        EmitCFI(RestoreI,
+                MCCFIInstruction::cfiDefCfa(
+                    nullptr, MRI->getDwarfRegNum(AEON::R1, true), Adjust));
+    }
+    if (MF.needsFrameMoves())
+      while (RestoreI != MBBI) {
+        Register Reg = RestoreI->getOperand(0).getReg();
+        ++RestoreI;
+        EmitCFI(RestoreI, MCCFIInstruction::createRestore(
+                              nullptr, MRI->getDwarfRegNum(Reg, true)));
+      }
   }
 
   // A return through the shared restore routine: it takes the stack pointer
@@ -420,12 +459,9 @@ void AEONFrameLowering::emitEpilogue(MachineFunction &MF,
     return;
   }
 
-  // In a realigned frame r22 (now back in r1) is the bottom of the
-  // callee-saved area, not of the whole frame.
-  const bool Realign = STI.getRegisterInfo()->hasStackRealignment(MF);
-  adjustStack(MBB, MBBI, DL,
-              Realign ? calleeSavedAreaSize(MFI) : MFI.getStackSize(),
-              MachineInstr::FrameDestroy);
+  adjustStack(MBB, MBBI, DL, Adjust, MachineInstr::FrameDestroy);
+  if (MF.needsFrameMoves() && Adjust)
+    EmitCFI(MBBI, MCCFIInstruction::cfiDefCfaOffset(nullptr, 0));
 }
 
 MachineBasicBlock::iterator AEONFrameLowering::eliminateCallFramePseudoInstr(

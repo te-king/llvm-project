@@ -2,13 +2,14 @@
 #define LLVM_LIB_TARGET_AEON_AEONTARGETMACHINE_H
 
 #include "AEONSubtarget.h"
+#include "llvm/ADT/StringMap.h"
 #include "llvm/CodeGen/CodeGenTargetMachineImpl.h"
 #include <optional>
 
 namespace llvm {
 
 class AEONTargetMachine : public CodeGenTargetMachineImpl {
-  AEONSubtarget Subtarget;
+  mutable StringMap<std::unique_ptr<AEONSubtarget>> Subtargets;
   std::unique_ptr<TargetLoweringObjectFile> TLOF;
 
 public:
@@ -19,9 +20,7 @@ public:
                     std::optional<CodeModel::Model> CodeModel,
                     CodeGenOptLevel OptLevel, bool JIT);
 
-  const AEONSubtarget *getSubtargetImpl(const Function & /*Fn*/) const override {
-    return &Subtarget;
-  }
+  const AEONSubtarget *getSubtargetImpl(const Function &F) const override;
 
   TargetPassConfig *createPassConfig(PassManagerBase &PM) override;
 

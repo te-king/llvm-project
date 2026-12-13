@@ -45,6 +45,15 @@ def AEONmfspr    : SDNode<"AEONISD::MFSPR", SDT_AEONMfspr,
                           [SDNPHasChain, SDNPSideEffect]>;
 def AEONmtspr    : SDNode<"AEONISD::MTSPR", SDT_AEONMtspr,
                           [SDNPHasChain, SDNPSideEffect]>;
+// Conditional store inside an interrupt-masked compare-exchange. Keep the
+// status restore on the common continuation of both paths.
+def AEONstoreIf : SDNode<"AEONISD::STORE_IF",
+    SDTypeProfile<0, 3, [SDTCisVT<0, i32>, SDTCisVT<1, i32>, SDTCisVT<2, i32>]>,
+    [SDNPHasChain, SDNPMayStore, SDNPMemOperand]>;
+def AEONstoreIf64 : SDNode<"AEONISD::STORE_IF64",
+    SDTypeProfile<0, 4, [SDTCisVT<0, i32>, SDTCisVT<1, i32>,
+                         SDTCisVT<2, i32>, SDTCisVT<3, i32>]>,
+    [SDNPHasChain, SDNPMayStore, SDNPMemOperand]>;
 def AEONtailcall : SDNode<"AEONISD::TAILCALL", SDT_AEONCall,
                           [SDNPHasChain, SDNPOptInGlue, SDNPVariadic]>;
 // 64-bit add/subtract: (lo, hi) = (alo, ahi) op (blo, bhi).
@@ -91,6 +100,12 @@ def HI16 : SDNodeXForm<imm, [{
 
 def brtarget   : Operand<OtherVT>;
 def calltarget : Operand<i32>;
+
+// A constant can fit simm16 even when the equivalent strict comparison
+// against C-1 does not (e.g. x >= -32768). Keep GES/GEU register-only.
+def immcc : TImmLeaf<i32, [{
+  return Imm != AEONCC::GES && Imm != AEONCC::GEU;
+}]>;
 
 def ccop : Operand<i32> {
   let PrintMethod = "printCCOperand";
@@ -302,6 +317,15 @@ defm : GotAddr<tconstpool>;
 // Memory
 //===----------------------------------------------------------------------===//
 
+def : Pat<(atomic_fence (timm), (timm)), (MEMBARRIER)>;
+
+let usesCustomInserter = 1, mayStore = 1 in {
+  def STORE_IF : Pseudo<(outs), (ins GPR:$cond, GPR:$ptr, GPR:$val),
+      [(AEONstoreIf GPR:$cond, GPR:$ptr, GPR:$val)]>;
+  def STORE_IF64 : Pseudo<(outs), (ins GPR:$cond, GPR:$ptr, GPR:$lo, GPR:$hi),
+      [(AEONstoreIf64 GPR:$cond, GPR:$ptr, GPR:$lo, GPR:$hi)]>;
+}
+
 def LWZ : Load<"b.lwz", load, addr32>;
 def LHZ : Load<"b.lhz", zextloadi16, addr16>;
 let Predicates = [HasLHS] in
@@ -340,12 +364,12 @@ let isBranch = 1, isTerminator = 1 in {
   def BCCI : AEONInst<(outs),
                       (ins ccop:$cc, GPR:$ra, simm8:$imm, brtarget:$target),
                       "l.b${cc}i\t$ra,$imm,$target",
-                      [(AEONbrcc bb:$target, timm:$cc, GPR:$ra, simm8:$imm)]>;
+                      [(AEONbrcc bb:$target, immcc:$cc, GPR:$ra, simm8:$imm)]>;
   let AddedComplexity = 1, Size = 8 in
   def BCCIW : AEONInst<(outs),
                        (ins ccop:$cc, GPR:$ra, simm16:$imm, brtarget:$target),
                        "b.sf${cc}i\t$ra,$imm\n\tb.bf\t$target",
-                       [(AEONbrcc bb:$target, timm:$cc, GPR:$ra,
+                       [(AEONbrcc bb:$target, immcc:$cc, GPR:$ra,
                          simm16:$imm)]>;
 
   let isBarrier = 1, isIndirectBranch = 1 in
@@ -361,8 +385,9 @@ class SelectCC<string cmp, string mov, DAGOperand rbty, DAGOperand rtty,
     : AEONInst<(outs GPR:$rd),
                (ins ccop:$cc, GPR:$ra, rbty:$rb, rtty:$rt, rfty:$rf),
                !strconcat(cmp, "\t$ra,$rb\n\t", mov, "\t$rd,$rt,$rf"),
-               [(set GPR:$rd, (AEONselectcc timm:$cc, GPR:$ra, rbty:$rb,
-                               rtty:$rt, rfty:$rf))]> {
+               [(set GPR:$rd,
+                     (AEONselectcc !if(!eq(rbty, GPR), timm, immcc):$cc,
+                                   GPR:$ra, rbty:$rb, rtty:$rt, rfty:$rf))]> {
   let Size = 8;
 }
 multiclass SelectCCForms<string cmp, DAGOperand rbty> {

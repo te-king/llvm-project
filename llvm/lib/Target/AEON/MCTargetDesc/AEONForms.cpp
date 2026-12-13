@@ -51,6 +51,21 @@ static bool holds(const MCInstrDesc &Encoding,
   using AEONForms::FormOperand;
   if (Encoding.getNumOperands() != Operands.size())
     return false;
+  // These field values select other instructions or reserved encodings.
+  // In particular lbz into r0 would assemble as pclwz. The short lbs
+  // encoding has no destination restriction in the measured ISA table.
+  switch (Encoding.getOpcode()) {
+  case AEON::BT_STACK:
+    if (Operands[2].K != FormOperand::Constant || Operands[2].V != 0)
+      return false;
+    [[fallthrough]];
+  case AEON::BN_LBZ:
+  case AEON::BG_LBZ:
+  case AEON::BG_LBS:
+    if (Operands[0].K == FormOperand::Register && Operands[0].V == AEON::R0)
+      return false;
+    break;
+  }
   for (unsigned I = 0; I < Operands.size(); ++I) {
     const FormOperand &Operand = Operands[I];
     if (const AEONOp::Shape *Shape = AEONOp::shape(Encoding.operands()[I])) {

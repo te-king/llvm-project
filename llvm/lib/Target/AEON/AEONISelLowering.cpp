@@ -13,6 +13,7 @@
 #include "llvm/CodeGen/CallingConvLower.h"
 #include "llvm/CodeGen/MachineFrameInfo.h"
 #include "llvm/CodeGen/MachineFunction.h"
+#include "llvm/CodeGen/MachineInstrBuilder.h"
 #include "llvm/CodeGen/MachineRegisterInfo.h"
 #include "llvm/CodeGen/SelectionDAG.h"
 #include "llvm/CodeGen/TargetCallingConv.h"
@@ -112,7 +113,7 @@ AEONTargetLowering::AEONTargetLowering(const TargetMachine &TM,
   setOperationAction(ISD::STACKRESTORE, MVT::Other, Expand);
 
   setOperationAction(ISD::VASTART, MVT::Other, Custom);
-  setOperationAction(ISD::VAARG, MVT::Other, Expand);
+  setOperationAction(ISD::VAARG, MVT::Other, Custom);
   setOperationAction(ISD::VACOPY, MVT::Other, Expand);
   setOperationAction(ISD::VAEND, MVT::Other, Expand);
 
@@ -136,8 +137,9 @@ AEONTargetLowering::AEONTargetLowering(const TargetMachine &TM,
       setOperationAction(Opc, VT, Custom);
   setOperationAction(ISD::ATOMIC_LOAD, MVT::i64, Custom);
   setOperationAction(ISD::ATOMIC_STORE, MVT::i64, Custom);
-  // Nothing to synchronise with on a single processor.
-  setOperationAction(ISD::ATOMIC_FENCE, MVT::Other, Custom);
+  // No hardware fence is required on this single core. Keep a compiler
+  // barrier through scheduling for both system and single-thread fences.
+  setOperationAction(ISD::ATOMIC_FENCE, MVT::Other, Legal);
 
   // Instructions may start at any byte.
   setMinFunctionAlignment(Align(1));
@@ -168,8 +170,21 @@ SDValue AEONTargetLowering::LowerOperation(SDValue Op,
   }
   case ISD::VASTART:
     return lowerVASTART(Op, DAG);
-  case ISD::ATOMIC_FENCE:
-    return Op.getOperand(0);
+  case ISD::VAARG: {
+    // CC_AEON packs arguments into contiguous words, including i64 split
+    // across r8 and the stack. Type legalization requests each half as
+    // i32, retaining the original alignment on the first half. Do not
+    // round the cursor up to that alignment.
+    SDLoc DL(Op);
+    SDValue List = Op.getOperand(1);
+    MachinePointerInfo Info(cast<SrcValueSDNode>(Op.getOperand(2))->getValue());
+    SDValue Ptr = DAG.getLoad(MVT::i32, DL, Op.getOperand(0), List, Info);
+    SDValue Next = DAG.getNode(ISD::ADD, DL, MVT::i32, Ptr,
+                               DAG.getConstant(4, DL, MVT::i32));
+    SDValue Chain = DAG.getStore(Ptr.getValue(1), DL, Next, List, Info);
+    return DAG.getLoad(MVT::i32, DL, Chain, Ptr, MachinePointerInfo(),
+                       Align(4));
+  }
   case ISD::ATOMIC_LOAD:
     return lowerAtomicLoad(Op, DAG);
   case ISD::ATOMIC_STORE:
@@ -532,12 +547,15 @@ SDValue AEONTargetLowering::lowerAtomicLoad(SDValue Op,
   auto *N = cast<AtomicSDNode>(Op);
   SDLoc DL(Op);
   EVT MemVT = N->getMemoryVT();
+  // Keep the original ordering, sync scope and volatility on the access.
   if (MemVT == MVT::i32)
     return DAG.getLoad(MVT::i32, DL, N->getChain(), N->getBasePtr(),
-                       N->getPointerInfo(), N->getAlign());
-  return DAG.getExtLoad(ISD::ZEXTLOAD, DL, MVT::i32, N->getChain(),
-                        N->getBasePtr(), N->getPointerInfo(), MemVT,
-                        N->getAlign());
+                       N->getMemOperand());
+  ISD::LoadExtType Ext = N->getExtensionType();
+  if (Ext == ISD::NON_EXTLOAD || Ext == ISD::EXTLOAD)
+    Ext = ISD::ZEXTLOAD;
+  return DAG.getExtLoad(Ext, DL, MVT::i32, N->getChain(), N->getBasePtr(),
+                        MemVT, N->getMemOperand());
 }
 
 SDValue AEONTargetLowering::lowerAtomicStore(SDValue Op,
@@ -549,9 +567,9 @@ SDValue AEONTargetLowering::lowerAtomicStore(SDValue Op,
     return buildMaskedAtomic(N, DAG).second;
   if (MemVT == MVT::i32)
     return DAG.getStore(N->getChain(), DL, N->getVal(), N->getBasePtr(),
-                        N->getPointerInfo(), N->getAlign());
+                        N->getMemOperand());
   return DAG.getTruncStore(N->getChain(), DL, N->getVal(), N->getBasePtr(),
-                           N->getPointerInfo(), MemVT, N->getAlign());
+                           MemVT, N->getMemOperand());
 }
 
 // old = *ptr; *ptr = f(old, val); with interrupts masked:
@@ -588,13 +606,17 @@ static std::pair<SDValue, SDValue> buildMaskedAtomic(SDNode *Node,
   SDValue Chain = DAG.getNode(AEONISD::MTSPR, DL, MVT::Other,
                               Saved.getValue(1), Masked, SPR);
 
+  // MTSPR on either side is a compiler barrier. Keep each constituent
+  // access volatile as well, including both halves when i64 is legalized.
+  constexpr auto Volatile = MachineMemOperand::MOVolatile;
   // The old value, zero-extended from the memory width.
   SDValue Old;
   if (N->getOpcode() != ISD::ATOMIC_STORE)
     Old = Full ? DAG.getLoad(VT, DL, Chain, Ptr, N->getPointerInfo(),
-                             N->getAlign())
+                             N->getAlign(), Volatile)
                : DAG.getExtLoad(ISD::ZEXTLOAD, DL, VT, Chain, Ptr,
-                                N->getPointerInfo(), MemVT, N->getAlign());
+                                N->getPointerInfo(), MemVT, N->getAlign(),
+                                Volatile);
 
   // Operands narrower than a register arrive with unspecified upper bits.
   auto ZExt = [&](SDValue V) {
@@ -606,15 +628,15 @@ static std::pair<SDValue, SDValue> buildMaskedAtomic(SDNode *Node,
                               DAG.getValueType(MemVT));
   };
 
-  SDValue New;
+  SDValue New, Success;
   if (N->getOpcode() == ISD::ATOMIC_LOAD) {
     // Only reached for 64 bits: the two halves must be read together.
   } else if (N->getOpcode() == ISD::ATOMIC_STORE) {
     New = N->getVal();
   } else if (N->getOpcode() == ISD::ATOMIC_CMP_SWAP) {
     SDValue Expected = ZExt(N->getOperand(2));
-    New = DAG.getSelectCC(DL, Old, Expected, N->getOperand(3), Old,
-                          ISD::SETEQ);
+    Success = DAG.getSetCC(DL, MVT::i32, Old, Expected, ISD::SETEQ);
+    New = N->getOperand(3);
   } else {
     SDValue Val = N->getVal();
     switch (N->getOpcode()) {
@@ -657,16 +679,69 @@ static std::pair<SDValue, SDValue> buildMaskedAtomic(SDNode *Node,
   }
 
   SDValue StoreChain = Old ? Old.getValue(1) : Chain;
-  if (New)
+  if (Success) {
+    // A failed cmpxchg must not write the observed value back.
+    SmallVector<SDValue, 5> Ops{StoreChain, Success, Ptr};
+    unsigned Opcode = AEONISD::STORE_IF;
+    if (VT == MVT::i64) {
+      auto [Lo, Hi] = DAG.SplitScalar(New, DL, MVT::i32, MVT::i32);
+      Ops.push_back(Lo);
+      Ops.push_back(Hi);
+      Opcode = AEONISD::STORE_IF64;
+    } else {
+      Ops.push_back(New);
+    }
+    StoreChain = DAG.getMemIntrinsicNode(
+        Opcode, DL, DAG.getVTList(MVT::Other), Ops, MemVT, N->getPointerInfo(),
+        N->getAlign(), MachineMemOperand::MOStore | Volatile);
+  } else if (New)
     StoreChain =
         Full ? DAG.getStore(StoreChain, DL, New, Ptr, N->getPointerInfo(),
-                            N->getAlign())
+                            N->getAlign(), Volatile)
              : DAG.getTruncStore(StoreChain, DL, New, Ptr, N->getPointerInfo(),
-                                 MemVT, N->getAlign());
+                                 MemVT, N->getAlign(), Volatile);
 
   SDValue Restore =
       DAG.getNode(AEONISD::MTSPR, DL, MVT::Other, StoreChain, Saved, SPR);
   return {Old, Restore};
+}
+
+MachineBasicBlock *
+AEONTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
+                                                MachineBasicBlock *MBB) const {
+  assert(MI.getOpcode() == AEON::STORE_IF ||
+         MI.getOpcode() == AEON::STORE_IF64);
+  MachineFunction &MF = *MBB->getParent();
+  const auto &TII = *MF.getSubtarget().getInstrInfo();
+  const DebugLoc &DL = MI.getDebugLoc();
+  auto *Store = MF.CreateMachineBasicBlock(MBB->getBasicBlock());
+  auto *Done = MF.CreateMachineBasicBlock(MBB->getBasicBlock());
+  auto Next = std::next(MBB->getIterator());
+  MF.insert(Next, Store);
+  MF.insert(Next, Done);
+  Done->splice(Done->end(), MBB, std::next(MI.getIterator()), MBB->end());
+  Done->transferSuccessorsAndUpdatePHIs(MBB);
+  MBB->addSuccessor(Store);
+  MBB->addSuccessor(Done);
+  Store->addSuccessor(Done);
+  BuildMI(MBB, DL, TII.get(AEON::BCCI))
+      .addImm(AEONCC::EQ)
+      .addReg(MI.getOperand(0).getReg())
+      .addImm(0)
+      .addMBB(Done);
+
+  MachineMemOperand *MMO = *MI.memoperands_begin();
+  unsigned Bytes = MMO->getSize().getValue();
+  unsigned Opc = Bytes == 1 ? AEON::SB : Bytes == 2 ? AEON::SH : AEON::SW;
+  for (unsigned I = 0; I < (Bytes == 8 ? 2u : 1u); ++I)
+    BuildMI(Store, DL, TII.get(Opc))
+        .addReg(MI.getOperand(2 + I).getReg())
+        .addReg(MI.getOperand(1).getReg())
+        .addImm(I * 4)
+        .addMemOperand(Bytes == 8 ? MF.getMachineMemOperand(MMO, I * 4, 4)
+                                  : MMO);
+  MI.eraseFromParent();
+  return Done;
 }
 
 SDValue AEONTargetLowering::lowerAtomicRMW(SDValue Op,
@@ -864,7 +939,10 @@ SDValue AEONTargetLowering::LowerCall(TargetLowering::CallLoweringInfo &CLI,
   // A call in tail position becomes a jump when the callee needs nothing
   // from this frame: all of its arguments are in registers and none of them
   // is a by-value copy that lives here.
+  // A tail jump restores the incoming stack. At a forced realignment
+  // boundary that could pass a word-aligned SP on to an ordinary callee.
   bool IsTailCall = CLI.IsTailCall && NumBytes == 0 &&
+                    !MF.getFunction().hasFnAttribute("stackrealign") &&
                     !MF.getFunction().hasFnAttribute("interrupt") &&
                     CallConv == MF.getFunction().getCallingConv() &&
                     none_of(Outs, [](const ISD::OutputArg &O) {
