@@ -9,8 +9,10 @@ class FunctionPass;
 class PassRegistry;
 
 FunctionPass *createAEONISelDag(AEONTargetMachine &TM);
+FunctionPass *createAEONCompactPass();
 
 void initializeAEONAsmPrinterPass(PassRegistry &);
+void initializeAEONCompactPass(PassRegistry &);
 void initializeAEONDAGToDAGISelLegacyPass(PassRegistry &);
 } // namespace llvm
 

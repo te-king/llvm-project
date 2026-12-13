@@ -16,6 +16,7 @@ add_public_tablegen_target(AEONCommonTableGen)
 
 add_llvm_target(AEONCodeGen
   AEONAsmPrinter.cpp
+  AEONCompact.cpp
   AEONFrameLowering.cpp
   AEONInstrInfo.cpp
   AEONISelDAGToDAG.cpp

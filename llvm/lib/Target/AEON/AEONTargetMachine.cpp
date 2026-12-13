@@ -16,6 +16,7 @@ extern "C" LLVM_ABI LLVM_EXTERNAL_VISIBILITY void LLVMInitializeAEONTarget() {
   RegisterTargetMachine<AEONTargetMachine> X(getTheAEONTarget());
   PassRegistry &PR = *PassRegistry::getPassRegistry();
   initializeAEONAsmPrinterPass(PR);
+  initializeAEONCompactPass(PR);
   initializeAEONDAGToDAGISelLegacyPass(PR);
 }
 
@@ -80,6 +81,11 @@ public:
   void addIRPasses() override {
     addPass(createAtomicExpandLegacyPass());
     TargetPassConfig::addIRPasses();
+  }
+
+  void addPreEmitPass() override {
+    if (getOptLevel() != CodeGenOptLevel::None)
+      addPass(createAEONCompactPass());
   }
 
   bool addInstSelector() override {
