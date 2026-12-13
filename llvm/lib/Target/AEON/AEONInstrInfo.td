@@ -438,7 +438,7 @@ def RET : AEONInst<(outs), (ins), "b.jr\tr9", [(AEONret)]>;
 let isReturn = 1, isTerminator = 1, isBarrier = 1 in
 def RFE : AEONInst<(outs), (ins), "b.rfe", [(AEONrfe)]>;
 
-def TRAP : AEONInst<(outs), (ins), "b.trap\t0", [(trap)]>;
+def TRAP : AEONInst<(outs), (ins), "b.trap\t0", [(debugtrap)]>;
 
 let Defs = [R1], Uses = [R1] in {
   def ADJCALLSTACKDOWN : Pseudo<(outs), (ins i32imm:$amt1, i32imm:$amt2),

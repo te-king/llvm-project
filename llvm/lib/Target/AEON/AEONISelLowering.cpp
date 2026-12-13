@@ -141,6 +141,10 @@ AEONTargetLowering::AEONTargetLowering(const TargetMachine &TM,
   // barrier through scheduling for both system and single-thread fences.
   setOperationAction(ISD::ATOMIC_FENCE, MVT::Other, Legal);
 
+  // A debugger can resume at the instruction following b.trap. Keep
+  // non-returning llvm.trap on the default expansion to abort.
+  setOperationAction(ISD::DEBUGTRAP, MVT::Other, Legal);
+
   // Instructions may start at any byte.
   setMinFunctionAlignment(Align(1));
   setPrefFunctionAlignment(Align(1));
