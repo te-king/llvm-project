@@ -47,8 +47,11 @@ def AEONmtspr    : SDNode<"AEONISD::MTSPR", SDT_AEONMtspr,
                           [SDNPHasChain, SDNPSideEffect]>;
 // Conditional store inside an interrupt-masked compare-exchange. Keep the
 // status restore on the common continuation of both paths.
+// STORE_IF: *ptr = val if a == b. STORE_IF64: the two words lo and hi if
+// differs == 0 (the bits in which the two 64-bit values compared differ).
 def AEONstoreIf : SDNode<"AEONISD::STORE_IF",
-    SDTypeProfile<0, 3, [SDTCisVT<0, i32>, SDTCisVT<1, i32>, SDTCisVT<2, i32>]>,
+    SDTypeProfile<0, 4, [SDTCisVT<0, i32>, SDTCisVT<1, i32>,
+                         SDTCisVT<2, i32>, SDTCisVT<3, i32>]>,
     [SDNPHasChain, SDNPMayStore, SDNPMemOperand]>;
 def AEONstoreIf64 : SDNode<"AEONISD::STORE_IF64",
     SDTypeProfile<0, 4, [SDTCisVT<0, i32>, SDTCisVT<1, i32>,
@@ -320,10 +323,11 @@ defm : GotAddr<tconstpool>;
 def : Pat<(atomic_fence (timm), (timm)), (MEMBARRIER)>;
 
 let usesCustomInserter = 1, mayStore = 1 in {
-  def STORE_IF : Pseudo<(outs), (ins GPR:$cond, GPR:$ptr, GPR:$val),
-      [(AEONstoreIf GPR:$cond, GPR:$ptr, GPR:$val)]>;
-  def STORE_IF64 : Pseudo<(outs), (ins GPR:$cond, GPR:$ptr, GPR:$lo, GPR:$hi),
-      [(AEONstoreIf64 GPR:$cond, GPR:$ptr, GPR:$lo, GPR:$hi)]>;
+  def STORE_IF : Pseudo<(outs), (ins GPR:$a, GPR:$b, GPR:$ptr, GPR:$val),
+      [(AEONstoreIf GPR:$a, GPR:$b, GPR:$ptr, GPR:$val)]>;
+  def STORE_IF64
+      : Pseudo<(outs), (ins GPR:$differs, GPR:$ptr, GPR:$lo, GPR:$hi),
+               [(AEONstoreIf64 GPR:$differs, GPR:$ptr, GPR:$lo, GPR:$hi)]>;
 }
 
 def LWZ : Load<"b.lwz", load, addr32>;

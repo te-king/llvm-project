@@ -37,7 +37,9 @@ define void @read_wide(ptr %p) {
 ; CHECK: b.mfspr [[SR:r[0-9]+]],r0,17
 ; CHECK: b.mtspr
 ; CHECK: b.lbz
-; CHECK: l.beqi {{.*}},0,[[DONE:[.A-Za-z0-9_]+]]
+; The store is branched round on the comparison itself.
+; CHECK-NOT: b.cmov
+; CHECK: l.bne {{r[0-9]+}},{{r[0-9]+}},[[DONE:[.A-Za-z0-9_]+]]
 ; CHECK: b.sb
 ; CHECK: [[DONE]]:
 ; CHECK: b.mtspr r0,[[SR]],17
@@ -50,7 +52,8 @@ define i8 @exchange8(ptr %p, i8 %old, i8 %new) {
 ; CHECK-LABEL: exchange32:
 ; CHECK: b.mtspr
 ; CHECK: b.lwz
-; CHECK: l.beqi {{.*}},0,[[DONE:[.A-Za-z0-9_]+]]
+; CHECK-NOT: b.cmov
+; CHECK: l.bne {{r[0-9]+}},{{r[0-9]+}},[[DONE:[.A-Za-z0-9_]+]]
 ; CHECK: b.sw
 ; CHECK: [[DONE]]:
 ; CHECK: b.mtspr
@@ -64,7 +67,9 @@ define i1 @exchange32(ptr %p, i32 %old, i32 %new) {
 ; CHECK: b.mtspr
 ; CHECK: b.lwz
 ; CHECK: b.lwz
-; CHECK: l.beqi {{.*}},0,[[DONE:[.A-Za-z0-9_]+]]
+; CHECK: b.or [[DIFFERS:r[0-9]+]],
+; CHECK-NOT: b.cmov
+; CHECK: l.bnei [[DIFFERS]],0,[[DONE:[.A-Za-z0-9_]+]]
 ; CHECK: b.sw
 ; CHECK: b.sw
 ; CHECK: [[DONE]]:
@@ -83,4 +88,32 @@ define i64 @exchange64(ptr %p, i64 %old, i64 %new) {
 define void @add16(ptr %p) {
   %v = atomicrmw add ptr %p, i16 1 monotonic
   ret void
+}
+
+; A retry loop tests the exchange's success, which is the comparison the
+; store was branched round on: neither is made into a 0 or 1 first.
+; CHECK-LABEL: retry:
+; CHECK-NOT: b.cmov
+; CHECK: b.mtspr
+; CHECK-NEXT: l.beq [[SEEN:r[0-9]+]],[[WANTED:r[0-9]+]],
+; CHECK-NOT: b.cmov
+; CHECK: l.bne [[SEEN]],[[WANTED]],
+; CHECK-NOT: b.cmov
+; CHECK: b.sw
+; CHECK-NOT: b.cmov
+; CHECK: b.jr r9
+define i32 @retry(ptr %p, i32 %mul) nounwind {
+entry:
+  %first = load atomic i32, ptr %p seq_cst, align 4
+  br label %again
+again:
+  %old = phi i32 [ %first, %entry ], [ %seen, %again ]
+  %m = mul i32 %old, %mul
+  %new = add i32 %m, 1
+  %pair = cmpxchg weak ptr %p, i32 %old, i32 %new seq_cst seq_cst
+  %seen = extractvalue { i32, i1 } %pair, 0
+  %ok = extractvalue { i32, i1 } %pair, 1
+  br i1 %ok, label %done, label %again
+done:
+  ret i32 %old
 }

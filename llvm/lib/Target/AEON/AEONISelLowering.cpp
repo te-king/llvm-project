@@ -437,6 +437,8 @@ static AEONCC::CondCode invertAEONCC(AEONCC::CondCode CC, SDValue &LHS,
 
 // A branch or a select that tests a truth value another compare has just put
 // into a register, "(a <cc> b ? 1 : 0) != 0", tests a <cc> b itself instead.
+// So does a test against the other of the two values, "... != 1": the
+// success of a compare-exchange in a retry loop comes that way.
 // These arise when the legalizer expands something into a compare after the
 // generic combines that would have merged the two have run.
 SDValue AEONTargetLowering::PerformDAGCombine(SDNode *N,
@@ -449,17 +451,21 @@ SDValue AEONTargetLowering::PerformDAGCombine(SDNode *N,
   unsigned First = IsBranch ? 2 : 0;
   auto CC = (AEONCC::CondCode)N->getConstantOperandVal(First);
   SDValue Inner = N->getOperand(First + 1);
-  if ((CC != AEONCC::EQ && CC != AEONCC::NE) ||
-      !isNullConstant(N->getOperand(First + 2)) ||
+  auto *Against = dyn_cast<ConstantSDNode>(N->getOperand(First + 2));
+  if ((CC != AEONCC::EQ && CC != AEONCC::NE) || !Against ||
       Inner.getOpcode() != AEONISD::SELECT_CC || !Inner.hasOneUse())
     return SDValue();
   auto *InnerT = dyn_cast<ConstantSDNode>(Inner.getOperand(3));
   auto *InnerF = dyn_cast<ConstantSDNode>(Inner.getOperand(4));
-  if (!InnerT || !InnerF || InnerT->isZero() == InnerF->isZero())
+  if (!InnerT || !InnerF || InnerT->getAPIntValue() == InnerF->getAPIntValue())
+    return SDValue();
+  // The value tested against is one of the inner compare's two results.
+  bool IsTrueV = Against->getAPIntValue() == InnerT->getAPIntValue();
+  if (!IsTrueV && Against->getAPIntValue() != InnerF->getAPIntValue())
     return SDValue();
 
   // The outer test holds when the inner compare does, or when it does not.
-  bool Same = (CC == AEONCC::NE) == !InnerT->isZero();
+  bool Same = (CC == AEONCC::EQ) == IsTrueV;
   auto InnerCC = (AEONCC::CondCode)Inner.getConstantOperandVal(0);
   SDValue LHS = Inner.getOperand(1), RHS = Inner.getOperand(2);
   SDLoc DL(N);
@@ -664,14 +670,15 @@ static std::pair<SDValue, SDValue> buildMaskedAtomic(SDNode *Node,
                               DAG.getValueType(MemVT));
   };
 
-  SDValue New, Success;
+  // For a compare-exchange: the two words that are equal if it is to store.
+  SDValue New, Seen, Wanted;
   if (N->getOpcode() == ISD::ATOMIC_LOAD) {
     // Only reached for 64 bits: the two halves must be read together.
   } else if (N->getOpcode() == ISD::ATOMIC_STORE) {
     New = N->getVal();
   } else if (N->getOpcode() == ISD::ATOMIC_CMP_SWAP) {
-    SDValue Expected = ZExt(N->getOperand(2));
-    Success = DAG.getSetCC(DL, MVT::i32, Old, Expected, ISD::SETEQ);
+    Seen = Old;
+    Wanted = ZExt(N->getOperand(2));
     New = N->getOperand(3);
   } else {
     SDValue Val = N->getVal();
@@ -715,17 +722,21 @@ static std::pair<SDValue, SDValue> buildMaskedAtomic(SDNode *Node,
   }
 
   SDValue StoreChain = Old ? Old.getValue(1) : Chain;
-  if (Success) {
-    // A failed cmpxchg must not write the observed value back.
-    SmallVector<SDValue, 5> Ops{StoreChain, Success, Ptr};
+  if (Seen) {
+    // A failed cmpxchg must not write the observed value back. The store
+    // is branched round on the comparison itself: making a 0 or 1 of it
+    // first would cost a compare and a conditional move more.
+    SmallVector<SDValue, 6> Ops{StoreChain};
     unsigned Opcode = AEONISD::STORE_IF;
     if (VT == MVT::i64) {
+      // Two words are equal when no bit of either half differs.
+      SDValue Differs = DAG.getNode(ISD::XOR, DL, VT, Seen, Wanted);
+      auto [DLo, DHi] = DAG.SplitScalar(Differs, DL, MVT::i32, MVT::i32);
       auto [Lo, Hi] = DAG.SplitScalar(New, DL, MVT::i32, MVT::i32);
-      Ops.push_back(Lo);
-      Ops.push_back(Hi);
+      Ops.append({DAG.getNode(ISD::OR, DL, MVT::i32, DLo, DHi), Ptr, Lo, Hi});
       Opcode = AEONISD::STORE_IF64;
     } else {
-      Ops.push_back(New);
+      Ops.append({Seen, Wanted, Ptr, New});
     }
     StoreChain = DAG.getMemIntrinsicNode(
         Opcode, DL, DAG.getVTList(MVT::Other), Ops, MemVT, N->getPointerInfo(),
@@ -760,19 +771,30 @@ AEONTargetLowering::EmitInstrWithCustomInserter(MachineInstr &MI,
   MBB->addSuccessor(Store);
   MBB->addSuccessor(Done);
   Store->addSuccessor(Done);
-  BuildMI(MBB, DL, TII.get(AEON::BCCI))
-      .addImm(AEONCC::EQ)
-      .addReg(MI.getOperand(0).getReg())
-      .addImm(0)
-      .addMBB(Done);
+  // Past the store unless the words compared are equal: STORE_IF has the
+  // two, STORE_IF64 the bits in which its two differ.
+  const bool Wide = MI.getOpcode() == AEON::STORE_IF64;
+  if (Wide)
+    BuildMI(MBB, DL, TII.get(AEON::BCCI))
+        .addImm(AEONCC::NE)
+        .addReg(MI.getOperand(0).getReg())
+        .addImm(0)
+        .addMBB(Done);
+  else
+    BuildMI(MBB, DL, TII.get(AEON::BCC))
+        .addImm(AEONCC::NE)
+        .addReg(MI.getOperand(0).getReg())
+        .addReg(MI.getOperand(1).getReg())
+        .addMBB(Done);
 
+  const unsigned PtrAt = Wide ? 1 : 2;
   MachineMemOperand *MMO = *MI.memoperands_begin();
   unsigned Bytes = MMO->getSize().getValue();
   unsigned Opc = Bytes == 1 ? AEON::SB : Bytes == 2 ? AEON::SH : AEON::SW;
   for (unsigned I = 0; I < (Bytes == 8 ? 2u : 1u); ++I)
     BuildMI(Store, DL, TII.get(Opc))
-        .addReg(MI.getOperand(2 + I).getReg())
-        .addReg(MI.getOperand(1).getReg())
+        .addReg(MI.getOperand(PtrAt + 1 + I).getReg())
+        .addReg(MI.getOperand(PtrAt).getReg())
         .addImm(I * 4)
         .addMemOperand(Bytes == 8 ? MF.getMachineMemOperand(MMO, I * 4, 4)
                                   : MMO);
