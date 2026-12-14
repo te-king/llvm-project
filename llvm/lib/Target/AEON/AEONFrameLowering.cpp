@@ -196,9 +196,12 @@ void AEONFrameLowering::determineCalleeSaves(MachineFunction &MF,
   const Function &F = MF.getFunction();
   FuncInfo->setSaveRestoreCount(0);
   // The shared helpers have multiple entry points and no unwind rows.
-  // Use inline saves whenever the caller requires frame information.
+  // Use inline saves whenever the function needs an unwind table. Debug
+  // information alone must not decide this (MF.needsFrameMoves() is also
+  // true for it), or a debug build would differ from a release build:
+  // with the helpers its frame rows take effect after the save call.
   // The shared save call would overwrite an incoming r9 live-in.
-  if (!STI.hasSaveRestore() || MF.needsFrameMoves() ||
+  if (!STI.hasSaveRestore() || F.needsUnwindTableEntry() ||
       MF.getFrameInfo().isReturnAddressTaken() ||
       F.hasFnAttribute("interrupt") || F.hasFnAttribute(Attribute::Naked) ||
       F.isVarArg() || hasFP(MF) || FuncInfo->usesGlobalPointer())
@@ -340,6 +343,13 @@ void AEONFrameLowering::emitPrologue(MachineFunction &MF,
     for (const CalleeSavedInfo &CS : CSI)
       if (CS.getReg() != AEON::R9)
         Call.addReg(CS.getReg(), RegState::Implicit);
+    // Only debug information gets here (see determineCalleeSaves): the
+    // routine has stored every register by the time it returns.
+    if (EmitCFI)
+      for (const CalleeSavedInfo &CS : CSI)
+        BuildCFI(MCCFIInstruction::createOffset(
+            nullptr, MRI->getDwarfRegNum(CS.getReg(), true),
+            MFI.getObjectOffset(CS.getFrameIdx())));
   } else {
     for (const CalleeSavedInfo &CS : CSI) {
       // The incoming link may also feed llvm.returnaddress.
